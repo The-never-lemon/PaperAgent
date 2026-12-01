@@ -89,6 +89,7 @@ model.json
 doc/*
 !doc/后端优化实施方案.md
 !doc/后端优化实施图.html
+!doc/个人长期记忆技术选型与MVP设计.md
 paper-search-mcp/
 data/*
 .claude/*

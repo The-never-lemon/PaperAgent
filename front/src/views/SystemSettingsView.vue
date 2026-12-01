@@ -23,6 +23,7 @@ import {
   testModelConnectivity,
 } from "../api/settings";
 import StatusPill from "../components/StatusPill.vue";
+import PersonalMemoryPanel from "../components/settings/PersonalMemoryPanel.vue";
 import { pushToast } from "../stores/notifications";
 import type {
   AgentItem,
@@ -656,8 +657,9 @@ function handleError(error: unknown, title: string) {
       <div class="hero-actions">
         <button class="button secondary" type="button" :disabled="refreshing" @click="refreshSettings">
           <RefreshCw :size="16" :class="{ spinning: refreshing }" />
-          重新加载
+          重新加载模型
         </button>
+        <a class="button secondary" href="#personal-memory">个人记忆</a>
         <a class="button ghost-link" href="/docs" target="_blank" rel="noreferrer">
           API 文档
           <ArrowUpRight :size="16" />
@@ -1059,6 +1061,8 @@ function handleError(error: unknown, title: string) {
       </section>
 
     </template>
+
+    <PersonalMemoryPanel />
 
     <footer class="page-footer">
       <span>PaperAgent · 模型连接与调研助手</span>

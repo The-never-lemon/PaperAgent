@@ -24,6 +24,7 @@ from src.services.sessions import MessageHandler
 from src.services.topic_suggestions import prepare_topic_suggestions
 from src.utils import get_logger, logging_context, setup_logging
 
+from .routers.personal_memory import create_personal_memory_router
 from .routers.sessions import create_sessions_router
 from .routers.settings import create_settings_router
 from .routers.workspace import create_workspace_router
@@ -76,7 +77,9 @@ def create_app(
     # 中文注释：对话式调研改造的挂接点（实施方案 1.3）。
     # 原来的固定流水线处理器（build_paper_workflow_message_handler）已替换为
     # 主对话 Agent 处理器；runs/SSE/取消/持久化机制全部原样复用。
-    message_handler = message_handler or build_chat_message_handler(sessions_repo, settings_repo)
+    # 个人记忆与会话复用同一个本地数据库，管理页与主对话从这里拿到同一个存储。
+    memory_store = sessions_repo.backend if isinstance(sessions_repo, SQLiteSessionRepository) else None
+    message_handler = message_handler or build_chat_message_handler(sessions_repo, settings_repo, memory_store)
     run_service = SessionRunService(repo=sessions_repo, message_handler=message_handler)
 
     # 启动自愈：把上一次进程崩溃时残留的「正在运行」会话全部置成「已中断」，
@@ -113,6 +116,8 @@ def create_app(
     app = FastAPI(title="Papers Agents API", lifespan=lifespan)
     app.state.topic_suggestions = {"status": "loading", "source": "default", "topics": [], "updated_at": None}
     app.include_router(create_settings_router(settings_repo))
+    if memory_store is not None:
+        app.include_router(create_personal_memory_router(memory_store, sessions_repo.default_user_id))
     app.include_router(
         create_sessions_router(
             sessions_repo,

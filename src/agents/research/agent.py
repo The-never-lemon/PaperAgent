@@ -31,6 +31,7 @@ from src.models.workspace import (
     SessionWorkspace,
 )
 from src.paper_retrieval.identity import build_citation_lookup, resolve_citation_id
+from src.services.personal_memory import RecalledPersonalMemory, recall_personal_memory
 from src.utils import get_logger
 
 from src.agents.common.prompts import RESEARCH_AGENT_SYSTEM_PROMPT
@@ -46,6 +47,7 @@ from src.agents.common.tool_registry import ToolRegistry, ToolSpec
 
 
 if TYPE_CHECKING:
+    from src.repositories.sessions.sqlite import SessionStoreBackend
     from src.runtime.workflow import WorkflowNodeReporter
 
 
@@ -173,6 +175,7 @@ async def run_conversation_agent(
     context: ResearchToolContext,
     registry: ToolRegistry,
     chat_reporter: "WorkflowNodeReporter",
+    memory_store: "SessionStoreBackend | None" = None,
 ) -> JsonObject:
     """执行一次完整的对话回合：理解用户输入 → 工具循环 → 给出最终回复。
 
@@ -182,6 +185,7 @@ async def run_conversation_agent(
         registry: 当前阶段已注册的工具集合，模型只能看到并调用这些工具。
         chat_reporter: "对话调研"主节点的事件上报器，正文增量、思考增量、
             每轮用量和最终回复都通过它推给前端。
+        memory_store: 本机个人记忆存储。每轮只读一次，结果暂时用于模型请求。
 
     Returns:
         本轮结果，交给运行服务决定整轮记成什么状态：
@@ -209,6 +213,20 @@ async def run_conversation_agent(
     # 第一步：从消息表重建对话历史（本轮 user 消息已由 run 服务先行落库），
     # 拼出系统提示词 + 按预算压缩后的历史消息。文件/数据库读取放到线程里，避免卡住事件循环。
     record = await asyncio.to_thread(repo.get, session_key)
+    personal_memory = None
+    if memory_store is not None:
+        # 只用这轮用户实际发出的消息匹配主题。旧消息和工具结果都不会扩大这次召回。
+        user_message = next(
+            (
+                str(message["content"] or "")
+                for message in reversed(record.messages)
+                if message["role"] == "user" and message.get("turn_id") == turn_id
+            ),
+            "",
+        )
+        personal_memory = await asyncio.to_thread(
+            recall_personal_memory, memory_store, record.user_id, user_message
+        )
     # 中文注释：窗口按三级回退决定——供应商自己报的 → 用户在设置页配的 →
     # 都没有就用一个明确的保守上限。改造前这一步是"没配就当 1M"，等于替用户
     # 假设了一个很大的窗口；窗口其实很小的模型会一直被按 1M 估预算。
@@ -301,6 +319,7 @@ async def run_conversation_agent(
             window_tokens=window_tokens,
             callbacks=callbacks,
             round_no=round_no,
+            personal_memory=personal_memory,
         )
         if response is None:
             # 中文注释：材料大到压不进模型的窗口。硬发只会被供应商拒掉，不如
@@ -389,6 +408,7 @@ async def run_conversation_agent(
                     window_tokens=window_tokens,
                     callbacks=callbacks,
                     round_no=round_no + repair_count,
+                    personal_memory=personal_memory,
                 )
                 if response is None:
                     # 中文注释：纠偏只是锦上添花。压不进预算就保留已经写好的终答，
@@ -613,6 +633,7 @@ async def run_conversation_agent(
         window_tokens=window_tokens,
         callbacks=callbacks,
         round_no=MAX_TOOL_ROUNDS + 1,
+        personal_memory=personal_memory,
     )
     if response is None:
         chat_reporter.message(
@@ -715,6 +736,7 @@ async def _fit_request_within_budget(
     calibration: ContextCalibration,
     compress_llm: Any | None,
     tighten: float = 1.0,
+    personal_memory: RecalledPersonalMemory | None = None,
 ) -> "tuple[list[JsonObject] | None, str]":
     """把"这次要发出去的完整输入"收进预算，返回 (可以直接发的消息列表, 失败原因)。
 
@@ -733,6 +755,14 @@ async def _fit_request_within_budget(
 
     budget = int(budget_tokens(window_tokens) * tighten)
     chars_per_token = calibration.chars_per_token
+    if personal_memory is not None and messages and messages[0].get("role") == "system":
+        section = personal_memory.prompt_section(chars_per_token)
+        if section:
+            # 只改本次请求的副本。空间不足就按原消息继续，先舍弃记忆，再考虑压缩历史。
+            system_with_memory = {**messages[0], "content": str(messages[0]["content"]) + section}
+            request_with_memory = [system_with_memory, *messages[1:]]
+            if estimate_request_tokens(request_with_memory, tools, chars_per_token) <= budget:
+                return request_with_memory, ""
     if estimate_request_tokens(messages, tools, chars_per_token) <= budget:
         return messages, ""
 
@@ -791,6 +821,7 @@ async def _call_model_within_budget(
     window_tokens: int,
     callbacks: StreamCallbacks,
     round_no: int,
+    personal_memory: RecalledPersonalMemory | None = None,
 ) -> "tuple[Any | None, str]":
     """在预算内调用模型，返回 (响应, 失败原因)；失败原因为空表示这次调用正常回来了。
 
@@ -807,6 +838,7 @@ async def _call_model_within_budget(
         window_tokens=window_tokens,
         calibration=context.calibration,
         compress_llm=context.llm,
+        personal_memory=personal_memory,
     )
     if request_messages is None:
         return None, reason
@@ -825,6 +857,7 @@ async def _call_model_within_budget(
             "error_status_code": response.error_status_code,
         },
     )
+    # 供应商反馈窗口不够时，重试直接用原消息，给本轮内容留出更多位置。
     tightened, reason = await _fit_request_within_budget(
         messages,
         tools=tools,

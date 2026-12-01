@@ -443,6 +443,92 @@ class SessionStoreBackend:
             target_path.write_text(content, encoding=encoding)
         return target_path
 
+    def read_personal_memory(self, user_id: str, *, for_chat: bool = False) -> JsonObject:
+        """读取某个用户的使用开关与条目，主对话关闭记忆时跳过条目查询。"""
+
+        with self._connection() as connection:
+            # 开关和条目要从同一个时刻的数据库读取，避免同时保存时读到一半新、一半旧。
+            connection.execute("BEGIN")
+            setting = connection.execute(
+                "SELECT enabled FROM personal_memory_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            enabled = bool(setting and setting["enabled"])
+            if for_chat and not enabled:
+                return {"enabled": False, "items": []}
+            rows = connection.execute(
+                "SELECT * FROM personal_memory WHERE user_id = ? ORDER BY updated_at DESC, id",
+                (user_id,),
+            ).fetchall()
+            return {"enabled": enabled, "items": [self._personal_memory_item(row) for row in rows]}
+
+    def set_personal_memory_enabled(self, user_id: str, enabled: bool) -> None:
+        """保存是否在主对话中使用记忆，关闭时保留已有条目。"""
+
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO personal_memory_settings (user_id, enabled) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET enabled = excluded.enabled
+                """,
+                (user_id, int(enabled)),
+            )
+
+    def save_personal_memory_item(
+        self,
+        user_id: str,
+        kind: str,
+        key: str,
+        value: JsonObject,
+        *,
+        item_id: str | None = None,
+    ) -> JsonObject | None:
+        """新增或更新一条记忆。编辑主题时保留原编号和创建时间。"""
+
+        now = utc_now()
+        with self._connection() as connection:
+            if item_id is None:
+                row = connection.execute(
+                    """
+                    INSERT INTO personal_memory (id, user_id, kind, key, value_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (uuid.uuid4().hex, user_id, kind, key, self._dump_json(value), now, now),
+                ).fetchone()
+            else:
+                # 编辑时可以改主题名称。固定偏好必须继续对应原来的设置项。
+                row = connection.execute(
+                    """
+                    UPDATE personal_memory SET key = ?, value_json = ?, updated_at = ?
+                    WHERE user_id = ? AND id = ? AND kind = ? AND (kind = 'research_topic' OR key = ?)
+                    RETURNING *
+                    """,
+                    (key, self._dump_json(value), now, user_id, item_id, kind, key),
+                ).fetchone()
+            return self._personal_memory_item(row) if row is not None else None
+
+    def delete_personal_memory_item(self, user_id: str, item_id: str) -> bool:
+        """只删除该用户自己的条目，独立于会话删除和论文缓存清理。"""
+
+        with self._connection() as connection:
+            deleted = connection.execute(
+                "DELETE FROM personal_memory WHERE user_id = ? AND id = ?", (user_id, item_id)
+            )
+            return deleted.rowcount > 0
+
+    def _personal_memory_item(self, row: sqlite3.Row) -> JsonObject:
+        """解开条目内容，保留偏好字段名和前端编辑所需的编号。"""
+
+        value = self._load_json(row["value_json"])
+        return {
+            **value,
+            "id": row["id"],
+            "kind": row["kind"],
+            "key": row["key"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     def _initialize_schema(self) -> None:
         """初始化 SQLite 表结构与必要索引。"""
 
@@ -530,6 +616,23 @@ class SessionStoreBackend:
 
                 CREATE INDEX IF NOT EXISTS idx_paper_alias_paper_id ON paper_alias(paper_id);
                 CREATE INDEX IF NOT EXISTS idx_paper_session_paper_id ON paper_session(paper_id);
+
+                -- 个人记忆独立于聊天和论文。没有开关记录时，主对话默认不使用。
+                CREATE TABLE IF NOT EXISTS personal_memory_settings (
+                    user_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+                );
+
+                CREATE TABLE IF NOT EXISTS personal_memory (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('preference', 'research_topic')),
+                    key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (user_id, kind, key)
+                );
                 """
             )
 

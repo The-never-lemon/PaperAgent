@@ -28,6 +28,7 @@ from src.llm import ModelConfig, ProviderSnapshot, make_provider
 from src.models.sessions import SessionError
 from src.models.workspace import SessionWorkspace
 from src.repositories.sessions.base import SessionRepository
+from src.repositories.sessions.sqlite import SessionStoreBackend
 from src.repositories.settings.json import SettingsRepository
 from src.services.sessions import RuntimeEventEmitter
 from src.utils import get_logger
@@ -48,7 +49,11 @@ TOOL_NODE_TITLE = "工具执行"
 CHAT_WORKFLOW_NAME = "chat_agent"
 
 
-def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsRepository):
+def build_chat_message_handler(
+    repo: SessionRepository,
+    settings_repo: SettingsRepository,
+    memory_store: SessionStoreBackend | None = None,
+):
     """构建把会话消息交给对话式调研主 Agent 执行的处理器。
 
     返回的 handler 遵循 run 服务的既有约定：
@@ -143,6 +148,8 @@ def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsR
                 context=context,
                 registry=registry,
                 chat_reporter=chat_reporter,
+                # 只给正常主对话读取个人记忆，前面的综述续写走自己的会话资料。
+                memory_store=memory_store,
             )
         except asyncio.CancelledError:
             # 用户点了停止：原样上抛，run 服务会保留已产生的部分结果并推 turn_end(cancelled)。
