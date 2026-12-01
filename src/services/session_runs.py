@@ -392,7 +392,7 @@ class SessionRunService:
                 )
                 if resolved_handler is None:
                     raise SessionError("message handler is not configured", 500)
-                await invoke_message_handler_async(
+                result = await invoke_message_handler_async(
                     resolved_handler,
                     session_key,
                     content,
@@ -407,6 +407,19 @@ class SessionRunService:
                         assistant_buffer,
                     )
                     logger.info("run cancelled after user request")
+                    return
+                if result["status"] == "failed":
+                    # 主 Agent 和综述续写已经解释过的错误只更新整轮状态，不再
+                    # 额外生成一条相同文案的错误气泡。
+                    self._finalize_failure(
+                        session_key=session_key,
+                        run_id=run_id,
+                        turn_id=turn_id,
+                        assistant_buffer=assistant_buffer,
+                        error=RuntimeError(str(result.get("reason") or "本轮执行失败")),
+                        error_reported=result.get("error_reported") is True,
+                    )
+                    logger.info("后台 run 返回失败结果")
                     return
                 self._finalize_success(session_key, run_id, turn_id, assistant_buffer)
                 logger.info("后台 run 执行完成")
@@ -532,6 +545,7 @@ class SessionRunService:
         turn_id: str,
         assistant_buffer: AssistantMessageBuffer,
         error: Exception,
+        error_reported: bool = False,
     ) -> None:
         """在 run 失败时补发错误和终止事件，并统一收口状态。"""
 
@@ -542,20 +556,21 @@ class SessionRunService:
             self.repo.set_active_run_id(session_key, None)
             # 中文说明：状态已经保存后，才把错误和结束通知发给前端；这样前端
             # 收到通知后重新读取会话，会稳定地拿到 failed。
-            self._publish_runtime_event_nowait(
-                session_key,
-                run_id,
-                turn_id,
-                {
-                    "event": "error",
-                    "message": str(error),
-                    "content": str(error),
-                    "status": "failed",
-                    "turn_id": turn_id,
-                    "timestamp": utc_now(),
-                },
-                persist_event=True,
-            )
+            if not error_reported:
+                self._publish_runtime_event_nowait(
+                    session_key,
+                    run_id,
+                    turn_id,
+                    {
+                        "event": "error",
+                        "message": str(error),
+                        "content": str(error),
+                        "status": "failed",
+                        "turn_id": turn_id,
+                        "timestamp": utc_now(),
+                    },
+                    persist_event=True,
+                )
             self._publish_runtime_event_nowait(
                 session_key,
                 run_id,
@@ -563,6 +578,7 @@ class SessionRunService:
                 {
                     "event": "turn_end",
                     "status": "failed",
+                    "message": str(error),
                     "turn_id": turn_id,
                     "timestamp": utc_now(),
                 },

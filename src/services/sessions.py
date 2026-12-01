@@ -119,13 +119,22 @@ async def invoke_message_handler_async(
     content: str,
     frame: JsonObject,
     emit: RuntimeEventEmitter,
-) -> None:
-    """异步触发消息处理器，让后台 run 能直接 await 整条工作流。"""
+) -> JsonObject:
+    """执行一次消息处理，并把这轮是否成功明确交给运行服务。"""
 
     result = _call_message_handler(handler, chat_id, content, frame, emit)
     if inspect.isawaitable(result):
         result = await result
+    # 新的主 Agent 会直接返回运行结果。这里不能把 failed 当作普通返回值丢掉，
+    # 否则运行服务会把模型失败或综述续写失败错误地记成 completed。
+    if isinstance(result, dict):
+        status = str(result.get("status") or "")
+        if status not in {"completed", "failed"}:
+            raise TypeError("message handler result must have completed or failed status")
+        return result
+    # 仍在使用旧事件列表的调用方，事件照常发出；没有结构化失败就按完成处理。
     _emit_legacy_result(result, emit)
+    return {"status": "completed"}
 
 
 def _call_message_handler(

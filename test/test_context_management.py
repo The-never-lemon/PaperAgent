@@ -25,13 +25,14 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from src.agents.common.context_budget import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    ContextCalibration,
     budget_tokens,
     estimate_messages_tokens,
+    material_char_limit,
+    resolve_context_window,
 )
-from src.agents.reading.deep_read import (
-    REDUCE_INPUT_MAX_CHARS,
-    _build_reduce_user_content,
-)
+from src.agents.reading.deep_read import _build_reduce_user_content
 from src.agents.reading.paper_qa import (
     QA_MAX_TOOL_ROUNDS,
     PaperQaDeps,
@@ -231,10 +232,18 @@ class ContextBudgetTests(unittest.TestCase):
         # thinking 块必须被计入（它是 anthropic 后端会真实回传的大头）。
         self.assertGreater(with_thinking, base * 10)
 
-    def test_预算换算默认一兆窗口(self):
-        # 窗口没配时按 1M 计，预算 = 1M × 0.8。
-        self.assertEqual(budget_tokens(None), 838860)
+    def test_窗口按三级回退决定再换算预算(self):
+        # 中文说明：仍优先采用供应商上报值和显式配置，都没有时使用项目统一的 1M 默认窗口。
+        self.assertEqual(resolve_context_window(None, 200000), 200000)
+        self.assertEqual(resolve_context_window(8000, 200000), 200000)
+        self.assertEqual(resolve_context_window(8000), 8000)
+        # 两个来源都没有：与模型档位和系统配置保持一致，默认使用 1M。
+        self.assertEqual(resolve_context_window(None), DEFAULT_CONTEXT_WINDOW_TOKENS)
+        # 预算 = 窗口 × 0.8。
         self.assertEqual(budget_tokens(8000), 6400)
+        self.assertEqual(budget_tokens(None), int(DEFAULT_CONTEXT_WINDOW_TOKENS * 0.8))
+        # 大材料上限同样按窗口算，不再各自写死一个字符数。
+        self.assertEqual(material_char_limit(8000), int(8000 * 0.5 * 4.5))
 
 
 # ---------------------------------------------------------------------------
@@ -322,22 +331,30 @@ class BuildMessagesTests(unittest.TestCase):
             def progress(self, *args, **kwargs):
                 reporter_calls.append(kwargs)
 
-        from src.agents.research import agent as ra
-
-        old_rate = ra._RECENT_CHARS_PER_TOKEN
-        try:
-            # 正常值：应被采纳。
-            _report_round_usage(
-                _Reporter(), 1, _Response(usage={"prompt_tokens": 100}), [{"role": "user", "content": "x" * 450}]
-            )
-            self.assertAlmostEqual(ra._RECENT_CHARS_PER_TOKEN, 4.5, places=1)
-            # 异常值（字符率 0.05，比 1 还小）：不应被采纳。
-            _report_round_usage(
-                _Reporter(), 2, _Response(usage={"prompt_tokens": 10000}), [{"role": "user", "content": "x" * 500}]
-            )
-            self.assertAlmostEqual(ra._RECENT_CHARS_PER_TOKEN, 4.5, places=1)
-        finally:
-            ra._RECENT_CHARS_PER_TOKEN = old_rate
+        # 中文说明：校准值现在存在"本次运行"的 ContextCalibration 上，
+        # 不再是主 Agent 的模块级全局变量，所以直接看传进去的那个对象。
+        calibration = ContextCalibration()
+        # 正常值：应被采纳。
+        _report_round_usage(
+            _Reporter(),
+            1,
+            _Response(usage={"prompt_tokens": 100}),
+            [{"role": "user", "content": "x" * 450}],
+            calibration,
+        )
+        self.assertAlmostEqual(calibration.chars_per_token, 4.5, places=1)
+        self.assertEqual(calibration.last_prompt_tokens, 100)
+        # 异常值（字符率 0.05，比 1 还小）：字符率不应被采纳，
+        # 但"实测到的 prompt_tokens"仍要如实记下来，后面的预算校准靠它。
+        _report_round_usage(
+            _Reporter(),
+            2,
+            _Response(usage={"prompt_tokens": 10000}),
+            [{"role": "user", "content": "x" * 500}],
+            calibration,
+        )
+        self.assertAlmostEqual(calibration.chars_per_token, 4.5, places=1)
+        self.assertEqual(calibration.last_prompt_tokens, 10000)
 
 
 class RepairPairingTests(unittest.TestCase):
@@ -536,12 +553,16 @@ class QaToolCallNormalizerTests(unittest.TestCase):
 
 
 class _TruncateFulltextTests(unittest.TestCase):
+    # 中文说明：上限由调用方按模型窗口传入（见 llm_material_char_limit），
+    # 这里给一个明确的值来验证截断行为本身。
+    _LIMIT = 30000
+
     def test_短文本原样(self):
-        self.assertEqual(_truncate_fulltext("短文"), "短文")
+        self.assertEqual(_truncate_fulltext("短文", self._LIMIT), "短文")
 
     def test_长文本保留前后两段(self):
         text = "A" * 35000 + "中间" + "B" * 35000
-        out = _truncate_fulltext(text)
+        out = _truncate_fulltext(text, self._LIMIT)
         self.assertIn("已省略", out)
         self.assertIn("A", out)
         self.assertIn("B", out)
@@ -571,6 +592,11 @@ class PaperQaAgentLoopTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+# 中文说明：上限现在由调用方按模型窗口算出来传进去，不再是一个写死的模块常量，
+# 所以测试里也自己给一个明确的上限，断言才有意义。
+_REDUCE_TEST_LIMIT = 150000
+
+
 class ReduceInputTests(unittest.TestCase):
     """_build_reduce_user_content 的上限与省略标注。"""
 
@@ -579,14 +605,17 @@ class ReduceInputTests(unittest.TestCase):
             def __init__(self, cid):
                 self.chunk_id = cid
 
-        content = _build_reduce_user_content(
+        content, omitted_chunk_ids = _build_reduce_user_content(
             doc=types.SimpleNamespace(title="T", abstract="A" * 100, authors=[]),
             notes=["笔记一"],
             chunks=[_Chunk("c1")],
             figure_notes="",
+            max_chars=_REDUCE_TEST_LIMIT,
         )
         payload = json.loads(content)
         self.assertEqual(len(payload["分段笔记"]), 1)
+        # 没超限就一段都不该被丢掉。
+        self.assertEqual(omitted_chunk_ids, [])
 
     def test_超限时按块序保留并标注省略(self):
         class _Chunk:
@@ -596,14 +625,20 @@ class ReduceInputTests(unittest.TestCase):
         # 造 600 条超长笔记，保证超过 150000 上限很多。
         notes = ["笔记" * 500 for _ in range(600)]
         chunks = [_Chunk(f"c{i}") for i in range(600)]
-        content = _build_reduce_user_content(
+        content, omitted_chunk_ids = _build_reduce_user_content(
             doc=types.SimpleNamespace(title="T", abstract="A", authors=[]),
             notes=notes,
             chunks=chunks,
             figure_notes="",
+            max_chars=_REDUCE_TEST_LIMIT,
         )
-        self.assertLessEqual(len(content), REDUCE_INPUT_MAX_CHARS)
+        self.assertLessEqual(len(content), _REDUCE_TEST_LIMIT)
         self.assertIn("部分内容已省略", content)
+        # 中文说明：被砍掉的是尾部那些段。报告要能点名"哪几段没进汇总"，
+        # 所以编号必须如实回传，而且顺序仍是原文顺序。
+        self.assertTrue(omitted_chunk_ids)
+        kept = len(chunks) - len(omitted_chunk_ids)
+        self.assertEqual(omitted_chunk_ids, [f"c{i}" for i in range(kept, len(chunks))])
 
 
 if __name__ == "__main__":

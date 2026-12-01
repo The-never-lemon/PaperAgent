@@ -5,6 +5,7 @@ import asyncio
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from src.repositories.settings.json import SettingsRepository
 from src.services.session_runs import SessionRunService
 from src.services.chat_runtime import build_chat_message_handler
 from src.services.sessions import MessageHandler
+from src.services.topic_suggestions import prepare_topic_suggestions
 from src.utils import get_logger, logging_context, setup_logging
 
 from .routers.sessions import create_sessions_router
@@ -91,7 +93,25 @@ def create_app(
     except Exception:
         logger.exception("启动自愈失败，会话数据可能需要手动检查")
 
-    app = FastAPI(title="Papers Agents API")
+    # 中文说明：推荐只在后端进程启动时生成一次。浏览器刷新、新建会话和每轮回复都不会重新生成。
+    # 放在后台任务中执行，模型暂时不可用时，页面仍能立即打开并正常聊天。
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        task = asyncio.create_task(prepare_topic_suggestions(
+            repo=sessions_repo,
+            settings_repo=settings_repo,
+            state=application.state.topic_suggestions,
+        ))
+        try:
+            yield
+        finally:
+            # 中文说明：关闭应用时停止尚未完成的提炼，不让模型连接留在后台。
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    app = FastAPI(title="Papers Agents API", lifespan=lifespan)
+    app.state.topic_suggestions = {"status": "loading", "source": "default", "topics": [], "updated_at": None}
     app.include_router(create_settings_router(settings_repo))
     app.include_router(
         create_sessions_router(
@@ -173,6 +193,12 @@ def create_app(
                 "auth_required": False,
             },
         }
+
+    @app.get("/api/topic-suggestions")
+    async def topic_suggestions() -> JsonObject:
+        """中文说明：只返回已生成的推荐和准备状态；读取接口永远不调用模型。"""
+
+        return dict(app.state.topic_suggestions)
 
     _mount_frontend(app)
     logger.info(

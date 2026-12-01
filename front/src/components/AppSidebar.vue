@@ -9,7 +9,6 @@ import {
   PanelsTopLeft,
   Plus,
   Trash2,
-  UserRound,
   Workflow,
 } from "lucide-vue-next";
 import { computed } from "vue";
@@ -51,6 +50,11 @@ const groupedSessions = computed(() => {
 });
 
 const compactSessions = computed(() => props.sessions.slice(0, 6));
+
+/** 中文说明：历史摘要只用来快速辨认主题，去掉正文里的标题、加粗等标记，避免挤满符号。 */
+function previewText(value: string) {
+  return value.replace(/[#*_`]/g, "").replace(/\s+/g, " ").trim() || "等待输入主题";
+}
 
 /** 中文注释：把会话按更新时间分成几个简单区域，让历史列表更像“最近对话”，不会一长串看不清。 */
 function sessionBucket(value: string) {
@@ -116,14 +120,14 @@ function statusLabel(status: SessionStatus) {
 </script>
 
 <template>
-  <aside class="sidebar" :data-collapsed="collapsed">
+  <aside id="workspace-navigation" class="sidebar" :data-collapsed="collapsed" aria-label="研究导航">
     <div class="sidebar-head">
       <div class="brand-lockup">
         <!-- 品牌 logo：同一个 SVG 文件也用作浏览器标签页图标（见 index.html） -->
         <img class="brand-mark" src="/logo.svg?v=2" alt="PaperAgent 标志" />
         <div v-if="!collapsed" class="brand-copy">
-          <span class="eyebrow">论文调研工作台</span>
           <strong>PaperAgent</strong>
+          <span class="eyebrow">论文调研工作台</span>
         </div>
       </div>
       <button
@@ -136,56 +140,46 @@ function statusLabel(status: SessionStatus) {
       </button>
     </div>
 
+    <!-- 中文说明：新建调研是最常用的入口，直接显示文字，不再藏在历史旁的小加号里。 -->
+    <button class="sidebar-new-session" type="button" :disabled="creatingSession" aria-label="新建调研" @click="emit('createSession')">
+      <LoaderCircle v-if="creatingSession" class="spinning" :size="18" />
+      <Plus v-else :size="18" />
+      <span v-if="!collapsed">{{ creatingSession ? '正在创建…' : '新建调研' }}</span>
+    </button>
+
     <nav class="sidebar-nav" aria-label="主导航">
       <RouterLink
         class="nav-item"
         :class="{ active: route.name === 'sessions' }"
         to="/sessions"
+        aria-label="调研对话"
+        :aria-current="route.name === 'sessions' ? 'page' : undefined"
       >
         <Workflow :size="18" />
-        <span v-if="!collapsed">会话工作台</span>
+        <span v-if="!collapsed">调研对话</span>
       </RouterLink>
 
       <RouterLink
         class="nav-item"
         :class="{ active: route.name === 'settings' }"
         to="/settings"
+        aria-label="系统设置"
+        :aria-current="route.name === 'settings' ? 'page' : undefined"
       >
         <PanelsTopLeft :size="18" />
-        <span v-if="!collapsed">系统配置</span>
+        <span v-if="!collapsed">系统设置</span>
       </RouterLink>
     </nav>
 
     <section class="sidebar-history" aria-label="历史会话">
       <div v-if="!collapsed" class="sidebar-history-head">
         <div>
-          <span class="eyebrow">History</span>
-          <h2>历史会话</h2>
+          <h2>最近调研</h2>
         </div>
-        <button
-          class="icon-button sidebar-history-create"
-          type="button"
-          :disabled="creatingSession"
-          aria-label="新建会话"
-          @click="emit('createSession')"
-        >
-          <LoaderCircle v-if="creatingSession" class="spinning" :size="15" />
-          <Plus v-else :size="16" />
-        </button>
+        <span class="sidebar-history-count">{{ sessions.length }}</span>
       </div>
 
       <div v-if="collapsed" class="sidebar-history-compact">
-        <button
-          class="icon-button sidebar-history-create"
-          type="button"
-          :disabled="creatingSession"
-          aria-label="新建会话"
-          @click="emit('createSession')"
-        >
-          <LoaderCircle v-if="creatingSession" class="spinning" :size="15" />
-          <Plus v-else :size="16" />
-        </button>
-
         <button
           v-for="session in compactSessions"
           :key="session.key"
@@ -229,7 +223,7 @@ function statusLabel(status: SessionStatus) {
               <span class="sidebar-session-accent" aria-hidden="true"></span>
               <span class="sidebar-session-main">
                 <span class="sidebar-session-title">{{ session.title || '未命名会话' }}</span>
-                <span class="sidebar-session-preview">{{ session.preview || '等待输入主题' }}</span>
+                <span class="sidebar-session-preview">{{ previewText(session.preview || '') }}</span>
                 <span class="sidebar-session-meta">
                   <span class="sidebar-session-status-dot" aria-hidden="true"></span>
                   <span>{{ statusLabel(session.status) }}</span>
@@ -241,7 +235,9 @@ function statusLabel(status: SessionStatus) {
                 class="sidebar-session-delete"
                 type="button"
                 aria-label="删除会话"
+                :title="`删除调研：${session.title || '未命名会话'}`"
                 @click.stop="emit('removeSession', session.key)"
+                @keydown.stop
               >
                 <Trash2 :size="13" />
                 <span>删除</span>
@@ -252,11 +248,10 @@ function statusLabel(status: SessionStatus) {
       </template>
     </section>
 
-    <!-- 底部固定用户信息，给工作台保留一个稳定的个人入口。 -->
-    <div v-if="!collapsed" class="sidebar-user">
-      <span class="sidebar-user-avatar"><UserRound :size="16" /></span>
-      <span class="sidebar-user-copy"><strong>User Name</strong><small>user@example.com</small></span>
-      <ChevronLeft class="sidebar-user-chevron" :size="14" />
+    <!-- 中文说明：项目没有账户功能，不显示虚构的姓名和邮箱；底部说明论文归属。 -->
+    <div v-if="!collapsed" class="sidebar-workspace-note">
+      <strong>一段对话，一个研究主题</strong>
+      <span>论文与报告随当前调研保存。</span>
     </div>
   </aside>
 </template>

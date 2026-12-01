@@ -10,9 +10,10 @@
  * 底部的追问框把问题发回对话流（由主 Agent 调 ask_paper 工具基于
  * 报告 + 全文回答），提交后抽屉自动收起，答案以助手气泡形式出现在聊天里。
  */
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { FileDown, LoaderCircle, SendHorizonal, X } from "lucide-vue-next";
 
+import { deepReadCoverageText } from "../../lib/deep-read-coverage";
 import type { DeepReadReportPayload } from "../../types/chat";
 import MathText from "./MathText.vue";
 
@@ -33,6 +34,9 @@ const emit = defineEmits<{
 }>();
 
 const question = ref("");
+
+/** 中文说明：这份报告到底读了多少段；逐段读完整篇时是空字符串，不显示这一条。 */
+const coverageText = computed(() => deepReadCoverageText(props.report));
 
 // 每次切换论文时清空上一次的追问草稿。
 watch(
@@ -106,6 +110,7 @@ function setupItems(text: string): { label: string; body: string }[] {
         </header>
 
         <div v-if="report" class="deep-read-drawer-body">
+          <p v-if="coverageText" class="deep-read-warning deep-read-drawer-coverage">{{ coverageText }}</p>
           <section class="drawer-section drawer-score-section">
             <div class="drawer-overall">
               <strong>{{ report.overall_score }}</strong>

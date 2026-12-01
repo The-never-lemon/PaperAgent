@@ -23,6 +23,7 @@ export interface ChatPaperCard {
   year: number | null;
   venue: string;
   source: string;
+  /** 中文说明：卡片保留完整摘要，界面收起时只限制显示行数，展开后显示全文。 */
   abstract: string;
   url: string;
   pdf_url: string;
@@ -67,6 +68,16 @@ export interface DeepReadReportPayload {
   paper_id: string;
   title: string;
   source: "fulltext" | "abstract_fallback" | string;
+  /** 阅读质量：complete 每段都读到 / partial 有段落缺失 / degraded 摘要降级 / unknown 旧报告没记录。 */
+  quality?: string;
+  /** 全文一共切了多少段。旧报告没有这个记录，为 0。 */
+  total_chunks?: number;
+  /** 实际读到多少段。 */
+  read_chunks?: number;
+  /** 精读失败的片段编号。 */
+  failed_chunk_ids?: string[];
+  /** 因为汇总输入太长、没纳入报告的片段编号。 */
+  omitted_chunk_ids?: string[];
   main_question: string;
   methods: string[];
   datasets: string[];
@@ -93,6 +104,16 @@ export interface DeepReadCardPayload {
   kind: "deep_read_report";
   paper_id: string;
   source: string;
+  /** 阅读质量：complete / partial / degraded / unknown。改造前落库的旧卡片事件没有这个字段。 */
+  quality?: string;
+  /** 全文一共切了多少段（旧报告为 0）。 */
+  total_chunks?: number;
+  /** 实际读到多少段。 */
+  read_chunks?: number;
+  /** 读取失败的片段数（卡片只带数量，不带编号）。 */
+  failed_chunks?: number;
+  /** 因为篇幅没纳入汇总的片段数。 */
+  omitted_chunks?: number;
   artifact_id: string;
   /** 全文是否真的拿到了；false 表示这篇论文没能下载到全文，报告基于摘要生成。 */
   fulltext_available?: boolean;
@@ -120,6 +141,12 @@ export interface ReviewCardPayload {
   word_count: number;
   sections: ReviewSectionItem[];
   topic: string;
+  /** 综述质量：complete 每节都写完且审查通过 / partial 有章节没审成 / degraded 有章节写作失败。 */
+  quality?: string;
+  /** 质量不是 complete 时的中文说明，直接展示给用户看。 */
+  degraded_reason?: string;
+  /** 受影响的小节编号。 */
+  affected_sections?: string[];
 }
 
 /** 三种卡片载荷的联合类型（UISessionMessage.card 字段用）。 */

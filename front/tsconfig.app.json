@@ -9,7 +9,10 @@
     "module": "ESNext",
     "skipLibCheck": true,
     "moduleResolution": "Bundler",
-    "allowImportingTsExtensions": false,
+    // 中文注释：允许 import 里写 .ts 后缀。src 下的 *.test.ts 是拿 node --test 直接跑的，
+    // Node 不做后缀补全，相对导入必须写全名；打开这一项两边的写法才能统一。
+    // 它要求配套 noEmit（下面已经开了），不会真的产出文件。
+    "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
     "moduleDetection": "force",
@@ -20,5 +23,8 @@
     "noUnusedParameters": true,
     "types": ["vite/client"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.vue"],
+  // 中文注释：src 下的 *.test.ts 是用 node:test 跑的脚本，不进打包产物，
+  // 它们依赖 node 内置模块的类型，不该拿浏览器的编译规则去挑它们的毛病。
+  "exclude": ["src/**/*.test.ts"]
 }

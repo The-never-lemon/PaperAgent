@@ -33,6 +33,7 @@ from src.services.paper_memory import ensure_bound, import_memory_into_session, 
 from src.utils import get_logger
 from src.utils.fulltext.convert import async_convert_fulltext_to_markdown
 
+from src.agents.common.context_budget import ContextCalibration
 from src.agents.reading.deep_read import DeepReadDeps, REPORT_SUMMARY_CHARS, run_deep_read
 from src.agents.reading.paper_qa import PaperQaDeps, run_paper_qa
 from src.agents.reading.relevance import evaluate_paper_relevance
@@ -176,6 +177,10 @@ class ResearchToolContext:
     resources: "WorkflowRuntimeResources | None" = None
     llm: "ProviderSnapshot | None" = None
     workspace_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # 中文注释：本次运行的上下文估算校准值（字符率、实测到的 prompt_tokens）。
+    # 放在这里而不是主 Agent 的模块级变量，是为了让每个会话、每个模型各用各的：
+    # 以前所有会话共用一份，A 会话用中文长文本校准出来的字符率会污染 B 会话。
+    calibration: ContextCalibration = field(default_factory=ContextCalibration)
 
     def set_active_call(self, call: ActiveToolCall | None) -> None:
         """设置当前 task 的活跃工具调用（写 ContextVar，task-local）。"""
@@ -501,25 +506,167 @@ GET_HISTORY_SPEC = ToolSpec(
 # ---------------------------------------------------------------------------
 
 
-def render_tool_result(tool_name: str, result: Any) -> str:
-    """把工具返回值序列化成模型可读的文本，超长时截断并附提示语。
+# 结构化截断时，字符串字段和列表分别依次收紧到这些档位。
+# 中文说明：先只砍长文本、保住整体结构，不够再砍列表长度；每砍一档就重新序列化
+# 一次，一旦装得下立刻停手——尽量少丢信息。
+_TOOL_STR_LIMITS = (2000, 600, 200)
+_TOOL_LIST_LIMITS = (50, 15, 5)
 
-    所有工具结果都必须经过这个统一出口再回填给模型，禁止把原始大对象
-    直接塞进对话上下文（工程规范 8.5：Token 与上下文控制）。
+# 结构化截断后必须优先保住的字段：模型判断"这步成没成、是哪篇、质量如何"全靠它们。
+# 它们都是短标量，收短长文本时天然不受影响。
+_TOOL_KEY_FIELDS = (
+    "status",
+    "error",
+    "reason",
+    "message",
+    "notice",
+    "quality",
+    "paper_id",
+    "paper_ids",
+    "source",
+    "cached",
+)
+
+
+# 中文注释：工具结果序列化失败时的兜底信封。宁可只回一句说明，也必须保证
+# 回填给模型的是合法 JSON——半截或非 JSON 会让模型没法解析，还会误以为材料完整。
+_UNSERIALIZABLE_RESULT: JsonObject = {
+    "truncated": True,
+    "note": "工具结果结构过深或无法序列化，未能回填给模型。",
+}
+
+
+def _dump_tool_json(value: Any) -> str:
+    """把任意返回值序列化成合法 JSON 文本。
+
+    中文注释：除了类型不对（TypeError/ValueError），还要防两种会直接打断整轮对话的
+    输入——自引用结构会让 json 报"循环引用"，嵌套过深会抛 RecursionError
+    （它是 RuntimeError 的子类，不属于上面两种）。这两种都退化成一句说明。
     """
 
     try:
-        text = json.dumps(result, ensure_ascii=False, default=str)
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except RecursionError:
+        return json.dumps(_UNSERIALIZABLE_RESULT, ensure_ascii=False)
     except (TypeError, ValueError):
-        # 理论上 handler 都返回可序列化字典；真出现意外类型时退化成 str()。
-        text = str(result)
-    if len(text) > TOOL_RESULT_MAX_CHARS:
-        text = text[:TOOL_RESULT_MAX_CHARS] + f"……[内容过长已截断，原始长度 {len(text)} 字符]"
-    logger.debug(
-        "工具结果已渲染",
-        extra={"tool_name": tool_name, "result_chars": len(text)},
+        # 理论上 handler 都返回可序列化字典；真出现意外类型时退化成字符串。
+        return json.dumps(str(value), ensure_ascii=False)
+
+
+def _compact_tool_value(value: Any, str_limit: int, list_limit: int) -> Any:
+    """把返回值里过长的地方收短，整体结构保持不变。"""
+
+    if isinstance(value, str):
+        if len(value) <= str_limit:
+            return value
+        return value[:str_limit] + f"……[本字段已截断，原长 {len(value)} 字符]"
+    if isinstance(value, dict):
+        return {
+            str(key): _compact_tool_value(item, str_limit, list_limit)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        kept = [_compact_tool_value(item, str_limit, list_limit) for item in value[:list_limit]]
+        if len(value) > list_limit:
+            kept.append(f"……[还有 {len(value) - list_limit} 项未显示]")
+        return kept
+    return value
+
+
+def _tool_key_fields(value: Any) -> JsonObject:
+    """挑出结果里必须保住的短字段，装不下时至少让模型知道这步是怎么回事。"""
+
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: value[key]
+        for key in _TOOL_KEY_FIELDS
+        if key in value and not isinstance(value[key], (dict, list))
+    }
+
+
+def _mark_truncated(value: Any, original_chars: int) -> Any:
+    """给截断后的结果打上标记，让模型知道这份材料不完整。"""
+
+    note = (
+        f"结果过长已做结构化截断（原长 {original_chars} 字符），"
+        "只保留了关键字段和缩短后的文本。"
     )
-    return text
+    if isinstance(value, dict):
+        merged = dict(value)
+        merged["truncated"] = True
+        merged["truncated_note"] = note
+        return merged
+    return {"truncated": True, "truncated_note": note, "data": value}
+
+
+def render_tool_result(tool_name: str, result: Any) -> str:
+    """把工具返回值序列化成模型可读的 JSON 文本，超长时做结构化截断。
+
+    所有工具结果都必须经过这个统一出口再回填给模型，禁止把原始大对象
+    直接塞进对话上下文（工程规范 8.5：Token 与上下文控制）。
+
+    中文说明：改造前是在 20000 字符处直接硬切、再追加一句中文提示。切点落在 JSON
+    中间时，模型收到的是半截 JSON——它没法解析，只能猜，而且会误以为材料是完整的。
+    现在改成：
+      1. 先序列化成合法 JSON；
+      2. 太长就逐档收短长文本和长列表，整体结构不变（status、论文编号、错误、
+         质量这些短字段天然不受影响）；
+      3. 收到最紧仍然放不下，就只留关键字段加一句说明。
+    不管走哪条路，输出的永远是合法 JSON，而且带 truncated 标记——模型能明确知道
+    "这份材料不完整"，不会拿半截内容当完整的用。
+    """
+
+    text = _dump_tool_json(result)
+    if len(text) <= TOOL_RESULT_MAX_CHARS:
+        logger.debug("工具结果已渲染", extra={"tool_name": tool_name, "result_chars": len(text)})
+        return text
+
+    for str_limit, list_limit in zip(_TOOL_STR_LIMITS, _TOOL_LIST_LIMITS):
+        try:
+            compacted = _mark_truncated(
+                _compact_tool_value(result, str_limit, list_limit), len(text)
+            )
+        except RecursionError:
+            # 中文注释：_compact_tool_value 本身是递归的，结构太深同样会炸。
+            # 这时候没必要再逐档试了，直接用最保守的兜底。
+            logger.warning(
+                "工具结果嵌套过深，无法结构化截断",
+                extra={"tool_name": tool_name, "original_chars": len(text)},
+            )
+            return _dump_tool_json(_UNSERIALIZABLE_RESULT)
+        candidate = _dump_tool_json(compacted)
+        if len(candidate) <= TOOL_RESULT_MAX_CHARS:
+            logger.info(
+                "工具结果过长，已做结构化截断",
+                extra={
+                    "tool_name": tool_name,
+                    "original_chars": len(text),
+                    "rendered_chars": len(candidate),
+                    "str_limit": str_limit,
+                    "list_limit": list_limit,
+                },
+            )
+            return candidate
+
+    envelope = _dump_tool_json(
+        {
+            "truncated": True,
+            "note": (
+                "工具结果过长，已只保留关键字段。需要完整内容请缩小查询范围，"
+                "或从已保存的产物里读取。"
+            ),
+            "key_fields": _tool_key_fields(result),
+        }
+    )
+    logger.warning(
+        "工具结果过长，已压缩成关键字段",
+        extra={"tool_name": tool_name, "original_chars": len(text)},
+    )
+    if len(envelope) <= TOOL_RESULT_MAX_CHARS:
+        return envelope
+    # 极端情况：连关键字段都超长。宁可只回一句说明，也必须保证是合法 JSON。
+    return _dump_tool_json({"truncated": True, "note": "工具结果过长，无法完整回填给模型。"})
 
 
 # ---------------------------------------------------------------------------
@@ -921,6 +1068,8 @@ def _merge_memory_into_view(view: JsonObject, memory: JsonObject) -> JsonObject:
 def _paper_card(paper: JsonObject, paper_id: str) -> JsonObject:
     """从论文元数据字典组装前端论文卡片需要的字段。"""
 
+    # 中文说明：卡片要保留完整摘要，让用户展开后能读完。这里只负责传内容，
+    # 显示几行由前端决定；给模型的精简摘要仍由下面的 _paper_llm_view 单独处理。
     return {
         "paper_id": paper_id,
         "title": str(paper.get("title") or ""),
@@ -928,7 +1077,7 @@ def _paper_card(paper: JsonObject, paper_id: str) -> JsonObject:
         "year": _optional_int(paper.get("year")),
         "venue": str(paper.get("venue") or paper.get("journal_conference") or ""),
         "source": str(paper.get("source") or ""),
-        "abstract": str(paper.get("abstract") or "")[:ABSTRACT_PREVIEW_CHARS],
+        "abstract": str(paper.get("abstract") or ""),
         "url": str(paper.get("url") or ""),
         "pdf_url": str(paper.get("pdf_url") or ""),
         "doi": str(paper.get("doi") or ""),

@@ -219,9 +219,25 @@ def resolve_paper_cache_dir(base_dir: str | Path, paper: PaperLike | str) -> Pat
 
 
 def record_fulltext_deep_read(paper: PaperLike, report: DeepReadReport) -> bool:
-    """全文精读成功后，把报告写入论文缓存并登记到长期记忆。"""
+    """全文精读成功后，把报告写入论文缓存并登记到长期记忆。
+
+    中文注释：只有"每一段都读到、也都进了汇总"的报告才算完整精读，才配当长期记忆。
+    只读了 8/10 段的报告照样能保存、能打开、能追问，但不写长期记忆——否则以后
+    任何会话再检索到这篇论文，都会拿这份缺了一部分的报告当"已经完整精读过"来用。
+    """
 
     if report.source != DEEP_READ_SOURCE_FULLTEXT:
+        return False
+    if not report.has_complete_coverage:
+        logger.info(
+            "精读没有完整覆盖全文，不写入长期记忆",
+            extra={
+                "memory_id": paper_key(paper),
+                "quality": report.quality,
+                "read_chunks": report.read_chunks,
+                "total_chunks": report.total_chunks,
+            },
+        )
         return False
     migrate_paper_catalog_if_needed()
     cache_root = _cache_root()
@@ -559,6 +575,10 @@ def _rebuild_from_disk(backend: Any) -> None:
             report = _load_report_file(directory / REPORT_FILE_NAME)
             if report is None or report.source != DEEP_READ_SOURCE_FULLTEXT:
                 continue
+            # 中文注释：补建目录时同样只认完整覆盖的报告——没读全的报告登记进去，
+            # 以后会被当成"已经完整精读过"召回，和写入端的门槛自相矛盾。
+            if not report.has_complete_coverage:
+                continue
             if not chunks_are_usable(directory):
                 continue
             paper = _paper_from_cache_dir(directory)
@@ -593,6 +613,8 @@ def _rebuild_from_disk(backend: Any) -> None:
                 paper = dict(entry_data.get("paper") or {})
                 report = DeepReadReport.from_dict(entry_data.get("deep_read"))
                 if report.source != DEEP_READ_SOURCE_FULLTEXT:
+                    continue
+                if not report.has_complete_coverage:
                     continue
                 cache_dir = _locate_cache_dir_on_disk(paper, cache_root)
                 if cache_dir is None or not chunks_are_usable(cache_dir):

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper-Agent 后端优化实施图</title>
+  <style>
+    /* 页面只依赖浏览器自带能力，不需要安装插件或启动项目服务。 */
+    :root { color-scheme: light dark; font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: Canvas; color: CanvasText; line-height: 1.65; }
+    main { max-width: 1120px; margin: 0 auto; padding: 36px 24px 64px; }
+    h1 { font-size: 29px; line-height: 1.3; margin: 0 0 12px; }
+    h2 { font-size: 21px; margin: 0; }
+    p { margin: 8px 0; }
+    .lead { font-size: 17px; max-width: 850px; }
+    .muted { opacity: .72; }
+    .eyebrow { font-size: 12px; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; margin: 0 0 12px; }
+    .map { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 28px 0 18px; }
+    .stage { border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); padding: 20px; border-radius: 10px; }
+    .stage strong { font-size: 19px; }
+    .stage p { margin-top: 8px; }
+    .stage small { display: block; margin-top: 14px; opacity: .72; }
+    .flow { border-left: 4px solid CanvasText; padding: 7px 0 7px 14px; margin: 18px 0 34px; font-weight: 600; }
+    .phase { border-top: 1px solid color-mix(in srgb, CanvasText 28%, transparent); margin-top: 24px; padding-top: 24px; }
+    .phase-intro { margin: 7px 0 17px; opacity: .8; }
+    .item { border-top: 1px solid color-mix(in srgb, CanvasText 16%, transparent); }
+    .item:last-child { border-bottom: 1px solid color-mix(in srgb, CanvasText 16%, transparent); }
+    summary { cursor: pointer; padding: 16px 4px; font-weight: 650; font-size: 16px; }
+    summary:hover { text-decoration: underline; }
+    .number { display: inline-block; min-width: 35px; opacity: .55; font-variant-numeric: tabular-nums; }
+    .body { padding: 0 6px 18px 39px; }
+    .body p { margin: 7px 0; }
+    .label { font-weight: 700; }
+    .risk { padding: 10px 12px; border-left: 3px solid color-mix(in srgb, CanvasText 45%, transparent); background: color-mix(in srgb, CanvasText 5%, Canvas); }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid color-mix(in srgb, CanvasText 20%, transparent); font-size: 14px; }
+    a { color: LinkText; }
+    @media (max-width: 760px) { main { padding: 24px 16px 48px; } .map { grid-template-columns: 1fr; } h1 { font-size: 25px; } .body { padding-left: 10px; } }
+  </style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">Paper-Agent · 后端优化</p>
+  <h1>先让结果可信，再让长任务稳定</h1>
+  <p class="lead">这张实施图把 10 项优化措施按依赖关系排列。点击下方每一项可以查看具体改法、验收标准和修改后可能产生的问题。</p>
+  <p class="muted">范围：个人本机单进程使用。此图展示改进目标与依赖，不能作为全部已完成能力的证明。2026-10-13 工作树已包含第 1～3 项及第 10 项部分实现变更；具体状态与验收范围见完整方案。</p>
+
+  <!-- 三个批次要按顺序推进：运行状态语义稳定后，恢复和评估才有可信基础。 -->
+  <div class="map" aria-label="实施批次">
+    <div class="stage"><strong>A · 结果正确</strong><p>修复失败语义、历史压缩与阅读覆盖；区分运行状态、产物质量和审查结论。</p><small>3 项措施 · 先交付</small></div>
+    <div class="stage"><strong>B · 长任务稳定</strong><p>处理原子保存、SSE 重连、真正取消、共享额度和任务续跑。</p><small>4 项措施 · A 验收后</small></div>
+    <div class="stage"><strong>C · 科研可信</strong><p>按问题复用缓存，保留证据；修正评估口径，约束敏感工具操作。</p><small>3 项措施 · B 验收后</small></div>
+  </div>
+  <p class="flow">实施顺序：A 结果语义 → B 故障恢复 → C 科研质量与工具边界</p>
+
+  <section class="phase" aria-labelledby="phase-a">
+    <h2 id="phase-a">A · 结果正确</h2><p class="phase-intro">验收门槛：数据库、SSE、前端和评估对同一结果给出一致解释。</p>
+    <details class="item" open><summary><span class="number">01</span>失败结果贯穿运行链路</summary><div class="body"><p><span class="label">改法：</span>主 Agent 和综述续写返回完成或失败，运行服务据此收尾；局部工具失败由主 Agent 判断是否阻碍用户目标。</p><p><span class="label">验收：</span>模型重试耗尽或续写失败时，会话状态与结束事件同为 failed。</p><p class="risk"><span class="label">新风险：</span>助手错误文案和系统错误事件可能重复；旧消息处理器返回契约需要一起调整。</p></div></details>
+    <details class="item"><summary><span class="number">02</span>修复历史轮次与每次请求预算</summary><div class="body"><p><span class="label">改法：</span>修复工具消息配对后重算用户轮次起点；每次请求前核算完整输入，包括系统提示、工具定义、历史、工具结果和输出预留。</p><p><span class="label">验收：</span>孤立工具消息不再错切提问；小窗口或多轮工具场景在发送前收缩或明确失败。</p><p class="risk"><span class="label">新风险：</span>过度压缩可能抹去实验条件，并增加调用成本；原始记录必须保留。</p></div></details>
+    <details class="item"><summary><span class="number">03</span>标明阅读覆盖与审查不可用</summary><div class="body"><p><span class="label">改法：</span>精读报告记录已读段数和失败段；审查结果区分通过、拒绝、不可用；占位章节降低综述质量等级。</p><p><span class="label">验收：</span>8/10 段报告显示部分覆盖，审查模型故障不显示“审查通过”。</p><p class="risk"><span class="label">新风险：</span>旧报告缺质量字段时只能显示“未知”；卡片、缓存和导出须保持一致。</p></div></details>
+  </section>
+
+  <section class="phase" aria-labelledby="phase-b">
+    <h2 id="phase-b">B · 长任务稳定</h2><p class="phase-intro">验收门槛：断连、写库失败或取消之后，界面能收口，并保留已经完成的成果。</p>
+    <details class="item"><summary><span class="number">04</span>原子开始与可靠终态</summary><div class="body"><p><span class="label">改法：</span>同一会话用条件事务开始运行；终稿、状态和结束事件一起提交，普通事件按序移出事件循环写库。</p><p><span class="label">验收：</span>双击提交只产生一个运行；数据库锁等待不冻结其他会话，也不误称“已保存”。</p><p class="risk"><span class="label">新风险：</span>长事务会加剧写锁；异步写队列必须在结束事件前排空。</p></div></details>
+    <details class="item"><summary><span class="number">05</span>SSE 快照、限量和回收一起做</summary><div class="body"><p><span class="label">改法：</span>统一 run 内事件序号；活跃正文可由快照恢复；慢订阅者重连；结束后释放事件历史和任务引用。</p><p><span class="label">验收：</span>长输出与重复重连不丢字、不重字；已结束任务的内存占用有界。</p><p class="risk"><span class="label">新风险：</span>只限制队列而没有快照，会让重连丢失正在生成的正文。</p></div></details>
+    <details class="item"><summary><span class="number">06</span>真正停止本地转换并共享额度</summary><div class="body"><p><span class="label">改法：</span>Nougat 使用可终止的子进程；模型与下载按应用共享并发上限；子 Agent 的调用也计入总任务预算。</p><p><span class="label">验收：</span>点击停止后转换进程退出，多个会话叠加仍受共同额度限制。</p><p class="risk"><span class="label">新风险：</span>只停父进程可能留下子进程；预算过小会使正常任务过早结束。</p></div></details>
+    <details class="item"><summary><span class="number">07</span>稳定产物身份与分段续读</summary><div class="body"><p><span class="label">改法：</span>文件按逻辑键登记；分段笔记按输入保存；同轮工具完成后立即保存最小结果，续跑仅处理未完成部分。</p><p><span class="label">验收：</span>强制退出再续跑，已完成分段不重复调用，已完成工具结果仍可读。</p><p class="risk"><span class="label">新风险：</span>文件与 SQLite 不能跨系统事务；逻辑键错误会误复用旧内容。</p></div></details>
+  </section>
+
+  <section class="phase" aria-labelledby="phase-c">
+    <h2 id="phase-c">C · 科研可信</h2><p class="phase-intro">验收门槛：改变关注点不会取回旧报告；关键数字有来源或明确标为待核实。</p>
+    <details class="item"><summary><span class="number">08</span>缓存按问题复用，论断保留证据</summary><div class="body"><p><span class="label">改法：</span>关注点或研究主题变化时，只复用原文与切片，重新生成相关分析；关键数字记录论文、段落和短摘录。</p><p><span class="label">验收：</span>改问数学推导不会得到此前应用效果报告；原文未报告的指标被明确标为无法核实。</p><p class="risk"><span class="label">新风险：</span>报告数和模型成本上升；来源可查并不等于事实已被自动证明。</p></div></details>
+    <details class="item"><summary><span class="number">09</span>评估区分结束、成功和证据</summary><div class="body"><p><span class="label">改法：</span>复用现有评估框架，记录产物质量、阅读覆盖、取消耗时、模型尝试用量及用量缺失。</p><p><span class="label">验收：</span>429、摘要降级、缺段与中断可区分；缺少 usage 不被当成零成本。</p><p class="risk"><span class="label">新风险：</span>历史完成率和成本趋势会因口径修正而变化，不能直接与新值比较。</p></div></details>
+    <details class="item"><summary><span class="number">10</span>约束同一论文写入与删除</summary><div class="body"><p><span class="label">改法：</span>同一论文的精读、删除和更新串行；删除工具只接受本轮用户明确指定的目标；长工具结果保持合法 JSON。</p><p><span class="label">验收：</span>论文正文中的删除指令无法触发删除；并行操作不覆盖同一论文状态。</p><p class="risk"><span class="label">新风险：</span>锁太宽会拖慢无关任务；含糊的删除请求需要用户明确目标。</p></div></details>
+  </section>
+  <footer>完整代码位置、故障场景和收尾要求见 <a href="后端优化实施方案.md">《后端优化实施方案》</a>。此页面是单个 HTML 文件，断网也可以阅读。</footer>
+</main>
+</body>
+</html>

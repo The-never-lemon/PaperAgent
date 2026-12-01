@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import re
@@ -33,7 +34,13 @@ from src.paper_retrieval.identity import build_citation_lookup, resolve_citation
 from src.utils import get_logger
 
 from src.agents.common.prompts import RESEARCH_AGENT_SYSTEM_PROMPT
-from src.agents.common.context_budget import budget_tokens, estimate_messages_tokens
+from src.agents.common.context_budget import (
+    ContextCalibration,
+    budget_tokens,
+    estimate_messages_tokens,
+    estimate_request_tokens,
+    resolve_context_window,
+)
 from src.agents.research.tools import ActiveToolCall, ResearchToolContext, render_tool_result
 from src.agents.common.tool_registry import ToolRegistry, ToolSpec
 
@@ -77,16 +84,11 @@ TOOL_RESULT_PLACEHOLDER = (
     "或用对应工具重新获取。]"
 )
 
-# 中文注释：实测字符率的内存缓存（"最近一次实测：多少字符 ≈ 1 token"）。
-# 每轮模型调用返回真实 usage 后回填，越用越准；无锁、无落库，偶发并发
-# 写入也只是多算一次的事，不影响正确性。
-_RECENT_CHARS_PER_TOKEN = 4.5
-
-# 中文注释：上一轮请求供应商实际数出来的 prompt_tokens。它是唯一能反映
-# "真实上下文占用"的数字（估算器再好也只是近似）——用它做自适应校准：
-# 上一轮已经吃到窗口 75% 以上时，下一轮按比例压低预算强制收缩，避免
-# 估算误差或配置失真（比如窗口填了 1M 但供应商实际更小）导致请求被拒。
-_LAST_OBSERVED_PROMPT_TOKENS = 0
+# 中文注释：字符率和"上一轮实测的 prompt_tokens"现在都存在本次运行的
+# ContextCalibration 对象里（见 src/agents/common/context_budget.py）。
+# 改造前它们是这个模块里的全局变量，同一进程里所有会话、所有模型共用一份，
+# 会互相污染：A 会话用中文长文本校准出来的字符率，会被拿去给 B 会话的
+# 英文短对话估预算。
 
 # 上一轮实测 prompt_tokens 达到窗口的这个比例时，自适应校准开始干预。
 _ADAPTIVE_CALIBRATION_RATIO = 0.75
@@ -146,6 +148,15 @@ _CITATION_PLACEHOLDER_WORDS = {"todo", "note", "fixme"}
 # 模型调用失败时给用户的固定文案模板。
 LLM_FAILURE_MESSAGE = "抱歉，模型服务暂时不可用（{reason}），请稍后重试。"
 
+# 一轮对话跑完后交回运行服务的结果（实施方案第 1 项）。
+# 运行服务只看这个状态决定把整轮记成 completed 还是 failed，所以这里必须如实：
+#   completed —— 本轮确实给出了可交付的回答；
+#   failed    —— 主模型最终没能给出回答（重试耗尽，或轮次用满后收敛也失败）。
+# 特别注意：工具局部失败不算整轮失败。工具 A 失败、工具 B 给出足够依据、
+# 主 Agent 如实说明限制并完成回答，这一轮仍然是 completed，不能升级成 failed。
+RUN_STATUS_COMPLETED = "completed"
+RUN_STATUS_FAILED = "failed"
+
 # 工具失败事件里错误说明的截断长度（运行卡片只显示摘要）。
 TOOL_ERROR_DISPLAY_CHARS = 200
 
@@ -162,7 +173,7 @@ async def run_conversation_agent(
     context: ResearchToolContext,
     registry: ToolRegistry,
     chat_reporter: "WorkflowNodeReporter",
-) -> None:
+) -> JsonObject:
     """执行一次完整的对话回合：理解用户输入 → 工具循环 → 给出最终回复。
 
     Args:
@@ -172,8 +183,15 @@ async def run_conversation_agent(
         chat_reporter: "对话调研"主节点的事件上报器，正文增量、思考增量、
             每轮用量和最终回复都通过它推给前端。
 
-    本函数不抛业务异常：模型失败会转化为用户可读的回复；用户取消
-    （CancelledError）原样上抛，由 run 服务统一收尾。
+    Returns:
+        本轮结果，交给运行服务决定整轮记成什么状态：
+        {"status": "completed"}，或
+        {"status": "failed", "reason": 失败原因, "error_reported": True}。
+        中文说明：error_reported=True 表示失败文案已经作为助手消息给用户看过了，
+        运行服务收尾时不要再补发一条一模一样的错误气泡，否则页面会出现两个错误提示。
+
+    本函数不抛业务异常：模型失败会转化成用户可读的回复，并如实返回 failed；
+    用户取消（CancelledError）原样上抛，由 run 服务统一收尾。
     """
 
     if context.llm is None:
@@ -191,43 +209,54 @@ async def run_conversation_agent(
     # 第一步：从消息表重建对话历史（本轮 user 消息已由 run 服务先行落库），
     # 拼出系统提示词 + 按预算压缩后的历史消息。文件/数据库读取放到线程里，避免卡住事件循环。
     record = await asyncio.to_thread(repo.get, session_key)
-    # 中文注释：历史预算 = 模型上下文窗口 × 0.8（窗口没配按 1M 计，system.yaml
-    # 的 context_window_tokens 可调）；字符率用"最近一次实测值"，首轮没有实测
-    # 数据时用保守默认 4.5。
-    history_budget = budget_tokens(
-        getattr(context.llm, "context_window_tokens", None)
+    # 中文注释：窗口按三级回退决定——供应商自己报的 → 用户在设置页配的 →
+    # 都没有就用一个明确的保守上限。改造前这一步是"没配就当 1M"，等于替用户
+    # 假设了一个很大的窗口；窗口其实很小的模型会一直被按 1M 估预算。
+    calibration = context.calibration
+    window_tokens = resolve_context_window(
+        getattr(context.llm, "context_window_tokens", None),
+        _reported_context_window(context.llm),
     )
-    # 中文注释：自适应校准——上一轮请求的实际 prompt_tokens 已经逼近窗口
+    history_budget = budget_tokens(window_tokens)
+    # 中文注释：自适应校准——之前测到的实际 prompt_tokens 已经逼近窗口
     # （比如供应商的实际窗口比配置小、或估算偏保守）时，按实际占用反推一个
     # 更紧的预算，防止估算失真导致请求被供应商拒绝。
-    window_tokens = int(getattr(context.llm, "context_window_tokens", None) or 1048576)
-    if (
-        _LAST_OBSERVED_PROMPT_TOKENS > 0
-        and _LAST_OBSERVED_PROMPT_TOKENS / window_tokens >= _ADAPTIVE_CALIBRATION_RATIO
-    ):
-        adaptive_budget = int(_LAST_OBSERVED_PROMPT_TOKENS * 0.6)
-        history_budget = min(history_budget, adaptive_budget)
+    observed_prompt_tokens = calibration.last_prompt_tokens
+    if observed_prompt_tokens > 0 and observed_prompt_tokens / window_tokens >= _ADAPTIVE_CALIBRATION_RATIO:
+        history_budget = min(history_budget, int(observed_prompt_tokens * 0.6))
         logger.info(
-            "上一轮 prompt_tokens 逼近窗口，启用自适应预算校准",
+            "实测 prompt_tokens 逼近窗口，启用自适应预算校准",
             extra={
                 "session_key": session_key,
-                "observed_prompt_tokens": _LAST_OBSERVED_PROMPT_TOKENS,
+                "observed_prompt_tokens": observed_prompt_tokens,
                 "window_tokens": window_tokens,
                 "history_budget": history_budget,
             },
         )
+    logger.info(
+        "本轮上下文预算",
+        extra={
+            "session_key": session_key,
+            "window_tokens": window_tokens,
+            "history_budget": history_budget,
+            "chars_per_token": calibration.chars_per_token,
+        },
+    )
     messages = await build_llm_messages(
         record.messages,
         workspace,
         history_budget=history_budget,
-        chars_per_token=_RECENT_CHARS_PER_TOKEN,
+        chars_per_token=calibration.chars_per_token,
         compress_llm=context.llm,
     )
 
     # 工具执行的事件统一挂在 "tool" 节点下（对应 runtime.py 里 ("tool", 工具名) 的显示映射）。
     tool_reporter = chat_reporter.sync_port.for_node("tool", "工具执行")
     tool_call_seq = 0
-    tool_names = sorted(tool["function"]["name"] for tool in registry.as_llm_tools())
+    # 中文注释：工具定义每轮都要原样发给供应商，它自己也会占掉不少额度，
+    # 所以算进预算；只算一次就够，工具集合这一轮不会变。
+    tool_schemas = registry.as_llm_tools()
+    tool_names = sorted(tool["function"]["name"] for tool in tool_schemas)
     logger.info(
         "对话调研 run 开始",
         extra={
@@ -264,12 +293,28 @@ async def run_conversation_agent(
             on_thinking_delta=chat_reporter.reasoning_delta,
             on_tool_call_delta=on_tool_call_delta,
         )
-        response = await context.llm.provider.chat_stream(
-            messages,
-            callbacks,
-            tools=registry.as_llm_tools(),
+        response, overflow_reason = await _call_model_within_budget(
+            context=context,
+            chat_reporter=chat_reporter,
+            messages=messages,
+            tools=tool_schemas,
+            window_tokens=window_tokens,
+            callbacks=callbacks,
+            round_no=round_no,
         )
-        _report_round_usage(chat_reporter, round_no, response, messages)
+        if response is None:
+            # 中文注释：材料大到压不进模型的窗口。硬发只会被供应商拒掉，不如
+            # 如实告诉用户，并指明"缩小范围"这个可操作的方向。
+            logger.error(
+                "本轮输入超出上下文预算，未发送请求",
+                extra={"session_key": session_key, "turn_id": turn_id, "round": round_no},
+            )
+            chat_reporter.message(
+                role="assistant",
+                content=overflow_reason,
+                metadata={"kind": "text", "error": True},
+            )
+            return {"status": RUN_STATUS_FAILED, "reason": overflow_reason, "error_reported": True}
         if response.reasoning_content:
             # 思考流结束要给前端一个明确信号，界面上的"思考中"区域才会收起。
             chat_reporter.reasoning_end()
@@ -294,7 +339,13 @@ async def run_conversation_agent(
                 content=LLM_FAILURE_MESSAGE.format(reason=response.error_kind or "未知错误"),
                 metadata={"kind": "text", "error": True},
             )
-            return
+            # 中文注释：错误文案已经给用户看过了，但这一轮确实没产出回答，必须
+            # 如实交回 failed。否则会话状态、turn_end 和评估都会误记成"已完成"。
+            return {
+                "status": RUN_STATUS_FAILED,
+                "reason": f"模型服务暂时不可用（{response.error_kind or '未知错误'}）",
+                "error_reported": True,
+            }
 
         content = (response.content or "").strip()
 
@@ -323,13 +374,30 @@ async def run_conversation_agent(
                 repair_instruction = UNKNOWN_PAPER_ID_INSTRUCTION.format(
                     unknown_ids=", ".join(unknown)
                 )
-                messages.append({"role": "user", "content": repair_instruction})
+                # 中文注释：这是我们自己追加的纠偏指令，不是用户说的话。
+                # 打上标记，压缩时才不会把它当成"当前这一轮"的开头。
+                messages.append({"role": "user", "content": repair_instruction, "synthetic": True})
                 callbacks = StreamCallbacks(
                     on_content_delta=chat_reporter.delta,
                     on_thinking_delta=chat_reporter.reasoning_delta,
                 )
-                response = await context.llm.provider.chat_stream(messages, callbacks)
-                _report_round_usage(chat_reporter, round_no + repair_count, response)
+                response, overflow_reason = await _call_model_within_budget(
+                    context=context,
+                    chat_reporter=chat_reporter,
+                    messages=messages,
+                    tools=[],
+                    window_tokens=window_tokens,
+                    callbacks=callbacks,
+                    round_no=round_no + repair_count,
+                )
+                if response is None:
+                    # 中文注释：纠偏只是锦上添花。压不进预算就保留已经写好的终答，
+                    # 下面的兜底检查会把没核实到的引用编号如实标注给用户。
+                    logger.warning(
+                        "纠偏调用超出上下文预算，跳过纠偏",
+                        extra={"session_key": session_key, "reason": overflow_reason},
+                    )
+                    break
                 if not response.ok:
                     # 纠偏的模型调用失败：先退出循环。循环结束后的兜底检查会把
                     # 没核实的引用编号如实标注进终答，不会静默放行。
@@ -379,7 +447,7 @@ async def run_conversation_agent(
                     "repair_attempts": repair_count,
                 },
             )
-            return
+            return {"status": RUN_STATUS_COMPLETED}
 
         # 第四步：有工具调用的轮次。本轮正文先定格成一条消息（前端立即渲染），
         # 然后把 assistant(tool_calls) 消息加入上下文并同步落库（工程规范 8.4）。
@@ -531,13 +599,28 @@ async def run_conversation_agent(
         "主 Agent 工具轮次达到上限，强制收敛",
         extra={"session_key": session_key, "turn_id": turn_id, "max_rounds": MAX_TOOL_ROUNDS},
     )
-    messages.append({"role": "user", "content": ROUND_LIMIT_INSTRUCTION})
+    # 中文注释：这条收敛指令由程序追加，同样不是用户的提问，标出来。
+    messages.append({"role": "user", "content": ROUND_LIMIT_INSTRUCTION, "synthetic": True})
     callbacks = StreamCallbacks(
         on_content_delta=chat_reporter.delta,
         on_thinking_delta=chat_reporter.reasoning_delta,
     )
-    response = await context.llm.provider.chat_stream(messages, callbacks)
-    _report_round_usage(chat_reporter, MAX_TOOL_ROUNDS + 1, response, messages)
+    response, overflow_reason = await _call_model_within_budget(
+        context=context,
+        chat_reporter=chat_reporter,
+        messages=messages,
+        tools=[],
+        window_tokens=window_tokens,
+        callbacks=callbacks,
+        round_no=MAX_TOOL_ROUNDS + 1,
+    )
+    if response is None:
+        chat_reporter.message(
+            role="assistant",
+            content=overflow_reason,
+            metadata={"kind": "text", "error": True},
+        )
+        return {"status": RUN_STATUS_FAILED, "reason": overflow_reason, "error_reported": True}
     final_content = (response.content or "").strip() if response.ok else LLM_FAILURE_MESSAGE.format(
         reason=response.error_kind or "未知错误"
     )
@@ -560,7 +643,209 @@ async def run_conversation_agent(
                     "still_unknown": forced_unknown,
                 },
             )
+    # 中文注释：轮次用满后的强制收敛同样可能是失败的（模型重试耗尽）。这时也要
+    # 如实交回 failed，不能只发一句错误文案就把整轮当作完成。
+    if not response.ok:
+        chat_reporter.message(
+            role="assistant",
+            content=final_content,
+            metadata={"kind": "text", "error": True},
+        )
+        return {
+            "status": RUN_STATUS_FAILED,
+            "reason": f"轮次用满后生成终答失败（{response.error_kind or '未知错误'}）",
+            "error_reported": True,
+        }
     chat_reporter.message(role="assistant", content=final_content, metadata={"kind": "text"})
+    return {"status": RUN_STATUS_COMPLETED}
+
+
+# ---------------------------------------------------------------------------
+# 每次请求的预算核对与模型调用（实施方案第 2 项）
+# ---------------------------------------------------------------------------
+
+# 供应商说"上下文超限"时，按这个比例把预算再收紧一次，重组后重试一回。
+_CONTEXT_OVERFLOW_TIGHTEN_RATIO = 0.5
+
+# 供应商把"输入超出上下文窗口"也归进 400（invalid_request），只能再看一眼错误正文。
+# 这里只认明确指向上下文长度的说法，免得把"参数写错了"之类的问题也当成
+# "再压一压就能过"来重试，白白多花一次调用。
+_CONTEXT_OVERFLOW_HINTS = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "too many tokens",
+    "reduce the length",
+    # 中文注释：不同家说法不一样，光认前几句会漏。Anthropic 是
+    # "prompt is too long: N tokens > M maximum"，llama.cpp 风格的服务端是
+    # "the request exceeds the available context size"。漏判的后果是这条请求
+    # 拿不到"按更紧预算重试一次"的机会，用户只看到一句"模型服务暂时不可用"。
+    "prompt is too long",
+    "input is too long",
+    "exceeds the available context",
+)
+
+
+def _reported_context_window(llm: Any) -> "int | None":
+    """读供应商自己报出来的上下文窗口；供应商没报就返回 None。
+
+    中文说明：有些 OpenAI 兼容网关在模型目录里带 context_window 字段，这个值
+    比用户手填的更贴近实际，所以优先用它。今天的 provider 还没有上报，实际生效的
+    是配置值或保守上限；以后哪个 provider 报了就自动用它的，不必再改这里。
+    """
+
+    return getattr(getattr(llm, "provider", None), "context_window_tokens", None)
+
+
+def _is_context_overflow(response: Any) -> bool:
+    """判断这次失败是不是"输入超出了模型的上下文窗口"。"""
+
+    if getattr(response, "error_status_code", None) != 400:
+        return False
+    text = str(getattr(response, "content", "") or "").lower()
+    return any(hint in text for hint in _CONTEXT_OVERFLOW_HINTS)
+
+
+async def _fit_request_within_budget(
+    messages: list[JsonObject],
+    *,
+    tools: list[JsonObject],
+    window_tokens: int,
+    calibration: ContextCalibration,
+    compress_llm: Any | None,
+    tighten: float = 1.0,
+) -> "tuple[list[JsonObject] | None, str]":
+    """把"这次要发出去的完整输入"收进预算，返回 (可以直接发的消息列表, 失败原因)。
+
+    中文注释：改造前预算只在回合开头算一次，之后每轮往上下文里追加工具结果和思考块，
+    越滚越大，发请求前却不复核；估算里也没算系统提示和工具定义。现在每次真正要发
+    请求之前都核对一遍完整输入：系统提示 + 历史 + 工具定义 + 本轮工具结果 + 思考块。
+
+    收不下的处理顺序（和改造前一致，从便宜到贵）：
+      1. 先剥旧轮次的工具结果、清空思考块（不花钱）；
+      2. 再把装不下的最老整轮交给模型压成要点摘要；
+      3. 还是放不下就如实失败——绝不静默丢掉用户这次的问题或当前的工具结果。
+
+    中文说明：剥和压缩都作用在消息的深拷贝上。原列表里的 dict 后面几轮还要接着用
+    （也对应已经落库的内容），就地改会被带坏。
+    """
+
+    budget = int(budget_tokens(window_tokens) * tighten)
+    chars_per_token = calibration.chars_per_token
+    if estimate_request_tokens(messages, tools, chars_per_token) <= budget:
+        return messages, ""
+
+    working = copy.deepcopy(messages)
+    # 第 0 条是系统提示，它不属于任何一轮对话，压缩逻辑不能碰它。
+    system_message = working[0] if working and working[0].get("role") == "system" else None
+    body = working[1:] if system_message is not None else working
+    # 中文注释：轮次边界只认用户真正说过的话。"轮次已达上限，请直接给终答"这类
+    # 我们自己追加的指令（synthetic）不算一轮的开头——否则它会把保护位顶到它自己身上，
+    # 用户这一轮的提问和刚跑出来的工具结果反倒被当成旧历史压掉，而提示词还在让模型
+    # "基于以上已获得的信息"作答。那样模型只能硬编，用户还以为这就是本轮结论。
+    turn_starts = [
+        index
+        for index, message in enumerate(body)
+        if message.get("role") == "user" and not message.get("synthetic")
+    ]
+    if not turn_starts:
+        return None, "对话材料超出了模型的上下文窗口，而且没有可以安全裁剪的历史，请缩小范围后重试。"
+    # 中文注释：收缩时的闸门比的是"消息本身"，所以目标要扣掉必然要发出去的那部分
+    # （系统提示 + 工具定义）。不扣的话会出现"收缩时觉得没超、放行时又超了"：
+    # 一次压缩都没做就被判成"压不进上下文"，白白让用户缩小范围重来。
+    overhead = estimate_request_tokens(
+        [system_message] if system_message is not None else [], tools, chars_per_token
+    )
+    summary_lines, body = await _shrink_history_within_budget(
+        body,
+        turn_starts,
+        history_budget=max(1, budget - overhead),
+        chars_per_token=chars_per_token,
+        compress_llm=compress_llm,
+        # 中文注释：平时保住最近几轮的细节；供应商已经说超限时（tighten < 1），
+        # 只保当前这一轮，其余全部压缩——这时候"少给点细节"远好过"整轮发不出去"。
+        keep_recent=1 if tighten < 1.0 else KEEP_RECENT_TURNS_LITE,
+    )
+    rebuilt: list[JsonObject] = [system_message, *body] if system_message is not None else list(body)
+    if summary_lines:
+        # 中文注释：被压掉的轮次要留下要点，否则模型完全不知道之前聊过什么。
+        rebuilt.insert(
+            1 if system_message is not None else 0,
+            {"role": "system", "content": "## 更早轮次摘要\n" + "\n".join(summary_lines)},
+        )
+    if estimate_request_tokens(rebuilt, tools, chars_per_token) > budget:
+        return None, (
+            "对话材料超出了模型的上下文窗口，压缩到最近几轮之后仍然放不下。"
+            "请缩小这次的问题范围（比如指定论文编号、分段提问）后重试。"
+        )
+    return rebuilt, ""
+
+
+async def _call_model_within_budget(
+    *,
+    context: ResearchToolContext,
+    chat_reporter: "WorkflowNodeReporter",
+    messages: list[JsonObject],
+    tools: list[JsonObject],
+    window_tokens: int,
+    callbacks: StreamCallbacks,
+    round_no: int,
+) -> "tuple[Any | None, str]":
+    """在预算内调用模型，返回 (响应, 失败原因)；失败原因为空表示这次调用正常回来了。
+
+    中文说明：干两件事——
+      1. 发请求前核对完整输入，超了就按"先剥旧工具结果、再压缩整轮"的顺序收缩；
+      2. 供应商仍然回"上下文超限"时，按更紧的预算重组一次再重试，只重试这一回。
+    两条路都走不通时返回 (None, 原因)：调用方要如实告诉用户材料太大，
+    而不是硬发一个注定被拒的请求，让用户对着一个语焉不详的报错猜。
+    """
+
+    request_messages, reason = await _fit_request_within_budget(
+        messages,
+        tools=tools,
+        window_tokens=window_tokens,
+        calibration=context.calibration,
+        compress_llm=context.llm,
+    )
+    if request_messages is None:
+        return None, reason
+
+    response = await context.llm.provider.chat_stream(request_messages, callbacks, tools=tools)
+    _report_round_usage(chat_reporter, round_no, response, request_messages, context.calibration)
+    if not _is_context_overflow(response):
+        return response, ""
+
+    # 中文注释：估算说放得下、供应商说放不下——按更紧的预算再收一次，只重试这一回。
+    logger.warning(
+        "供应商报上下文超限，按更紧预算重组后重试一次",
+        extra={
+            "session_key": context.session_key,
+            "round": round_no,
+            "error_status_code": response.error_status_code,
+        },
+    )
+    tightened, reason = await _fit_request_within_budget(
+        messages,
+        tools=tools,
+        window_tokens=window_tokens,
+        calibration=context.calibration,
+        compress_llm=context.llm,
+        tighten=_CONTEXT_OVERFLOW_TIGHTEN_RATIO,
+    )
+    if tightened is None:
+        return None, reason
+    response = await context.llm.provider.chat_stream(tightened, callbacks, tools=tools)
+    _report_round_usage(chat_reporter, round_no, response, tightened, context.calibration)
+    if _is_context_overflow(response):
+        # 中文注释：压到最紧还是被拒。这时候要如实说"材料太大、请缩小范围"，
+        # 而不是把供应商那句泛化的报错原样丢给用户去猜——同一件事，换个说法
+        # 用户才知道下一步该干什么。
+        return None, (
+            "输入超出了模型的上下文窗口，压缩到最紧之后仍然放不下。"
+            "请缩小这次的问题范围（比如指定论文编号、分段提问）后重试。"
+        )
+    return response, ""
 
 
 # ---------------------------------------------------------------------------
@@ -603,16 +888,15 @@ async def build_llm_messages(
     的持久链路，前端历史渲染也读同一份数据，写了摘要会污染展示。
     """
 
-    # 第一步：逐行转换消息表记录，并记下每个"用户轮"的起始位置。
+    # 第一步：逐行转换消息表记录。轮次起点先不记——下面还要修配对，修完列表会变短，
+    # 那时候记的下标才是对的（见第 1.5 步之后的重新扫描）。
     converted: list[JsonObject] = []
-    turn_starts: list[int] = []
     for row in history_messages or []:
         role = str(row.get("role") or "")
         content = str(row.get("content") or "")
         if role == "user":
             if not content.strip():
                 continue
-            turn_starts.append(len(converted))
             converted.append({"role": "user", "content": content})
         elif role == "assistant":
             tool_calls = row.get("tool_calls")
@@ -668,6 +952,14 @@ async def build_llm_messages(
     #     tool_calls 框架直接去掉；
     #   - 找不到父亲的孤儿 tool 消息 → 丢弃。
     converted = _repair_tool_call_pairing(converted)
+
+    # 中文注释：轮次起点必须在配对修复之后重新扫一遍。修复会丢掉孤儿 tool 消息、
+    # 把"没有任何结果的 tool_calls"降级成普通正文，列表的长度和内容都变了；还用
+    # 修复前记下的下标去切，会把用户提问连同它的开头一起切掉，甚至切出"以孤儿
+    # 工具消息开头"这种协议非法的序列——上游按协议校验会直接 400 拒掉整次请求。
+    turn_starts = [
+        index for index, message in enumerate(converted) if message.get("role") == "user"
+    ]
 
     # 第二步：按预算逐层收缩历史。
     # 旧轮次的用户诉求先收集起来，无论走阶段 A 还是 B 都会进系统提示词的摘要节。
@@ -764,6 +1056,7 @@ async def _shrink_history_within_budget(
     history_budget: int,
     chars_per_token: float,
     compress_llm: Any | None = None,
+    keep_recent: int = KEEP_RECENT_TURNS_LITE,
 ) -> tuple[list[str], list[JsonObject]]:
     """把历史收缩到预算内，返回 (更早轮次的用户诉求/摘要列表, 收缩后的消息列表)。
 
@@ -771,18 +1064,31 @@ async def _shrink_history_within_budget(
       阶段 A：tool 结果 → 占位符、思考块 → 空、终答正文 → 只留前 400 字符；
       阶段 B：整轮移除（交由 LLM 压缩成一段要点摘要）。
     全程按"用户轮"整轮操作，tool_calls/tool 配对天然完整。
+
+    中文说明：keep_recent 是"最近几轮原样保留、绝不动"。平时按
+    KEEP_RECENT_TURNS_LITE 保住最近几轮的细节；当供应商已经明确回"上下文超限"
+    时（说明我们的估算偏乐观），调用方会把它调小到 1——只保当前这一轮，
+    其余全部按上面的顺序压缩。不管怎么压，当前这一轮的用户提问和
+    tool_calls/tool 配对都不会被拆开。
     """
 
     working = converted
     summary_lines: list[str] = []
+    # 中文注释：压缩这件事本身也要留痕——剥掉了多少字、压掉几轮、额外花了多少
+    # 模型用量。这些是排查"为什么这次回答变差了"时最先要看的东西，
+    # 改造前它们一条都没记，压缩等于在黑箱里发生。
+    archived_chars = 0
+    peeled_rounds = 0
+    removed_turns: list[list[JsonObject]] = []
+    compressed_chars = 0
 
     # ---------- 阶段 A：剥工具结果（零成本，不调模型） ----------
     # 从最老的轮次开始，把"最近 KEEP_RECENT_TURNS_LITE 轮"以外的旧轮次逐轮剥离，
     # 每剥一轮重新估算一次，直到估算 token 不超过预算，或者可剥的旧轮剥完。
-    if len(turn_starts) > KEEP_RECENT_TURNS_LITE:
+    if len(turn_starts) > keep_recent:
         # 受保护的最近几轮从 message 列表的这个下标开始，阶段 A 绝不越过它。
-        protected_start = turn_starts[-KEEP_RECENT_TURNS_LITE]
-        peelable_starts = turn_starts[:-KEEP_RECENT_TURNS_LITE]
+        protected_start = turn_starts[-keep_recent]
+        peelable_starts = turn_starts[:-keep_recent]
     else:
         protected_start = len(working)
         peelable_starts = []
@@ -799,6 +1105,7 @@ async def _shrink_history_within_budget(
             segment = working[peel_start:peel_end]
             for message in segment:
                 role = str(message.get("role") or "")
+                archived_chars += len(str(message.get("content") or ""))
                 if role == "tool":
                     # 工具结果 → 一句占位符（写明工具名和取回方式）。
                     message["content"] = TOOL_RESULT_PLACEHOLDER.format(
@@ -819,6 +1126,7 @@ async def _shrink_history_within_budget(
                         if len(content) > 400:
                             message["content"] = content[:400] + "……[旧回复已截断]"
             peel_start = peel_end
+            peeled_rounds += 1
             if estimate_messages_tokens(working, chars_per_token) <= history_budget:
                 break
 
@@ -827,10 +1135,9 @@ async def _shrink_history_within_budget(
     # 每次取一整轮（user 轮起点之间的所有消息都属于这一轮，assistant(tool_calls)
     # 和 tool 结果天然整体进出），直到估算不超预算、或只剩 KEEP_RECENT_TURNS_LITE 轮。
     if estimate_messages_tokens(working, chars_per_token) > history_budget:
-        removed_turns: list[list[JsonObject]] = []
         remaining_starts = list(turn_starts)
         while (
-            len(remaining_starts) > KEEP_RECENT_TURNS_LITE
+            len(remaining_starts) > keep_recent
             and estimate_messages_tokens(working, chars_per_token) > history_budget
         ):
             # 每次取最老的一整轮：它的终点 = 下一轮起点相对当前 working 开头的偏移。
@@ -842,6 +1149,9 @@ async def _shrink_history_within_budget(
                 else len(working)
             )
             removed_turns.append(working[:next_cut])
+            compressed_chars += sum(
+                len(str(message.get("content") or "")) for message in working[:next_cut]
+            )
             working = working[next_cut:]
             remaining_starts = remaining_starts[1:]
         if removed_turns:
@@ -852,6 +1162,19 @@ async def _shrink_history_within_budget(
                 # 压缩失败（没传模型/调用失败/输出为空）兜底：不重试也不崩，
                 # 只罗列这些轮次里用户的原始诉求，信息量少但比直接丢失好。
                 summary_lines.extend(_fallback_user_request_lines(removed_turns))
+
+    if peeled_rounds or removed_turns:
+        logger.info(
+            "历史已按预算收缩",
+            extra={
+                "peeled_rounds": peeled_rounds,
+                "archived_chars": archived_chars,
+                "compressed_rounds": len(removed_turns),
+                "compressed_chars": compressed_chars,
+                "kept_messages": len(working),
+                "history_budget": history_budget,
+            },
+        )
 
     return summary_lines or [], working
 
@@ -943,9 +1266,22 @@ async def _run_compression_call(raw_text: str, compress_llm: Any) -> str:
             extra={"error_kind": response_model.error_kind or "未知错误"},
         )
         return ""
+    input_chars = len(raw_text)
     summary = (response_model.content or "").strip()
     if len(summary) > COMPRESSED_SUMMARY_MAX_CHARS:
         summary = summary[:COMPRESSED_SUMMARY_MAX_CHARS] + "……"
+    # 中文注释：压缩是额外花钱的一次模型调用，用量必须记下来——不然"这次任务的
+    # 总成本为什么比预期高"永远查不清。
+    usage = normalize_token_usage(getattr(response_model, "usage", None))
+    logger.info(
+        "历史压缩调用完成",
+        extra={
+            "input_chars": input_chars,
+            "summary_chars": len(summary),
+            "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"),
+        },
+    )
     return summary
 
 
@@ -1153,6 +1489,7 @@ def _report_round_usage(
     round_no: int,
     response: Any,
     messages: list[JsonObject] | None = None,
+    calibration: ContextCalibration | None = None,
 ) -> None:
     """把一轮模型调用的 token 用量上报到"对话调研"主卡片（工程规范 8.3/8.7）。
 
@@ -1172,18 +1509,20 @@ def _report_round_usage(
     # 中文注释：回填实测字符率。prompt_tokens 是供应商数出来的真实值，除以
     # 本轮发送的所有消息总字符数就是最实在的比例；极端异常的测量值不采纳。
     prompt_tokens = usage.get("input_tokens") or 0
-    if prompt_tokens > 0 and messages:
-        total_chars = sum(
-            len(str(m.get("content") or "")) + len(str(m.get("role") or "")) for m in messages
-        )
-        if total_chars > 0:
-            global _RECENT_CHARS_PER_TOKEN, _LAST_OBSERVED_PROMPT_TOKENS
-            measured = total_chars / prompt_tokens
-            if 1.0 <= measured <= 100.0:
-                _RECENT_CHARS_PER_TOKEN = round(measured, 3)
-            # 中文注释：实测 prompt_tokens 一并留档——下一轮 run 开始时用来做
-            # 自适应预算校准（见 run_conversation_agent 第一步）。
-            _LAST_OBSERVED_PROMPT_TOKENS = int(prompt_tokens)
+    if prompt_tokens > 0 and calibration is not None:
+        # 中文注释：实测 prompt_tokens 只记在这次运行自己的校准对象上。
+        # 它是唯一能反映"真实上下文占用"的数字，用来给后面的请求收紧预算。
+        calibration.last_prompt_tokens = int(prompt_tokens)
+        if messages:
+            total_chars = sum(
+                len(str(m.get("content") or "")) + len(str(m.get("role") or "")) for m in messages
+            )
+            if total_chars > 0:
+                measured = total_chars / prompt_tokens
+                # 极端异常的测量值不采纳，免得一次脏数据把字符率带偏。
+                if 1.0 <= measured <= 100.0:
+                    calibration.chars_per_token = round(measured, 3)
+
 
 def _arguments_summary(arguments: JsonObject) -> str:
     """把工具参数压成日志和评测用的短 JSON 字符串（不打印完整大对象）。"""

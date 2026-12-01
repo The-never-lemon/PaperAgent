@@ -56,8 +56,8 @@ def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsR
     frame 里携带 run 服务组装好的运行上下文（含取消控制与共享资源）。
     """
 
-    async def _handler(chat_id: str, content: str, frame: JsonObject, emit: RuntimeEventEmitter) -> None:
-        """执行一次对话回合：装配上下文 → 交给主 Agent 工具循环。"""
+    async def _handler(chat_id: str, content: str, frame: JsonObject, emit: RuntimeEventEmitter) -> JsonObject:
+        """执行一次对话回合，并把主 Agent 的完成或失败结果向上传递。"""
 
         turn_id = str(frame.get("turn_id") or "")
         run_id = str(frame.get("run_id") or "") or None
@@ -120,7 +120,7 @@ def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsR
             # 主 Agent 的工具循环，省掉一整轮模型调用。
             resume_thread_id = str(frame.get("resume_review_thread") or "").strip()
             if resume_thread_id:
-                await _resume_review_run(
+                return await _resume_review_run(
                     thread_id=resume_thread_id,
                     session_key=chat_id,
                     turn_id=turn_id,
@@ -130,7 +130,6 @@ def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsR
                     cancellation=runtime.cancellation,
                     llm=llm,
                 )
-                return
 
             registry = build_research_tool_registry(context)
 
@@ -140,7 +139,7 @@ def build_chat_message_handler(repo: SessionRepository, settings_repo: SettingsR
                 "开始执行对话式调研",
                 extra={"session_key": chat_id, "turn_id": turn_id, "content_length": len(content)},
             )
-            await run_conversation_agent(
+            return await run_conversation_agent(
                 context=context,
                 registry=registry,
                 chat_reporter=chat_reporter,
@@ -171,7 +170,7 @@ async def _resume_review_run(
     reporter: WorkflowNodeReporter,
     cancellation: WorkflowCancellation | None,
     llm: ProviderSnapshot,
-) -> None:
+) -> JsonObject:
     """接着写一篇没写完的综述。
 
     中文说明：用户点"继续"时走这条路。它不经过主 Agent 的工具循环，而是直接把
@@ -195,13 +194,24 @@ async def _resume_review_run(
         llm=llm,
     )
     logger.info("开始继续未写完的综述", extra={"session_key": session_key, "thread_id": thread_id})
-    # 失败已经被 resume_review 折成 {status:"failed", reason}，这里只记日志，不抛异常，
-    # 免得把一次"没找到可续跑的记录"升级成整轮运行失败。
+    # 续写失败会返回结构化结果。失败卡片已经展示了原因，仍须把失败状态交给
+    # 运行服务；否则数据库和页面上的整轮状态会错误地显示“已完成”。
     result = await resume_review(thread_id=thread_id, deps=deps)
     logger.info(
         "继续综述结束",
         extra={"session_key": session_key, "thread_id": thread_id, "status": result.get("status")},
     )
+    if result.get("status") == "failed":
+        return {
+            "status": "failed",
+            "reason": str(result.get("reason") or "综述续写失败"),
+            # 综述节点已经给前端发了带原因的失败卡片，无需再发第二条错误气泡。
+            "error_reported": True,
+        }
+    if result.get("status") == "ok":
+        return {"status": "completed"}
+    # 子 Agent 若返回未知状态，不能猜成成功；交给运行服务统一失败收尾。
+    return {"status": "failed", "reason": "综述续写返回了无法识别的结果"}
 
 
 def _load_llm_snapshot(settings_repo: SettingsRepository):

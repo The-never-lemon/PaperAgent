@@ -2,7 +2,9 @@
 
 import { reactive } from "vue";
 
-export type ToastTone = "success" | "error" | "info";
+// 中文注释：warning 是"没失败但有情况"的那一档（比如上传的是扫描版 PDF、没抽到文字层），
+// 既不该报错也不该说成功，所以单独留一档。
+export type ToastTone = "success" | "error" | "info" | "warning";
 
 export interface ToastAction {
   label: string;

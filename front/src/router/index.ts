@@ -3,7 +3,6 @@
 import { createRouter, createWebHistory } from "vue-router";
 
 import ChatView from "../views/ChatView.vue";
-import SystemSettingsView from "../views/SystemSettingsView.vue";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -22,7 +21,8 @@ const router = createRouter({
     {
       path: "/settings",
       name: "settings",
-      component: SystemSettingsView,
+      // 中文说明：进入设置页时再读取表单代码，首次打开研究工作台时少下载一部分脚本。
+      component: () => import("../views/SystemSettingsView.vue"),
     },
   ],
 });

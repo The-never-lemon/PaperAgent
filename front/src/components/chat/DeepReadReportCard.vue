@@ -9,8 +9,10 @@
  * 一句话总结和四个维度分数；点"查看完整报告"打开右侧抽屉。
  * 卡片本身只拿预览字段，完整报告由父组件去工作区再取。
  */
+import { computed } from "vue";
 import { FileText } from "lucide-vue-next";
 
+import { deepReadCoverageText } from "../../lib/deep-read-coverage";
 import type { DeepReadCardPayload } from "../../types/chat";
 import MathText from "./MathText.vue";
 
@@ -23,6 +25,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   open: [payload: DeepReadCardPayload];
 }>();
+
+/** 中文说明：这份报告到底读了多少段。逐段读完整篇时是空字符串，模板里不显示。
+ *  拿到全文不等于每段都读到了，所以来源徽章是"全文精读"时也可能出现这条提示。 */
+const coverageText = computed(() => deepReadCoverageText(props.payload));
 
 /** 中文说明：把四个维度整理成「标签 + 分数」两块，模板里循环渲染，
  *  避免四段几乎一样的标记。标签用简称，卡片比较窄，长名字放不下。 */
@@ -56,6 +62,8 @@ function dimensions(payload: DeepReadCardPayload) {
         本篇论文无法下载全文{{ payload.fulltext_failure_reason ? `（${payload.fulltext_failure_reason}）` : "" }}，
         以下报告基于标题和摘要生成，未通读全文。
       </p>
+      <!-- 中文注释：只读了 8/10 段、或者旧报告没记录覆盖情况时，卡片上要说清楚。 -->
+      <p v-if="coverageText" class="deep-read-warning">{{ coverageText }}</p>
       <p v-if="payload.short_summary" class="deep-read-summary"><MathText :text="payload.short_summary" /></p>
       <div class="deep-read-dims">
         <span v-for="dim in dimensions(props.payload)" :key="dim.label" class="deep-read-dim">

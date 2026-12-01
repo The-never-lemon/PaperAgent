@@ -30,6 +30,7 @@ from src.utils import get_logger
 from src.utils.llm_json import parse_llm_json
 from src.utils.fulltext.chunkers import load_chunks_file
 
+from src.agents.common.context_budget import llm_material_char_limit
 from src.agents.common.contracts import JsonObject
 from src.agents.common.prompts import PAPER_QA_SYSTEM_PROMPT
 
@@ -196,7 +197,12 @@ async def _run_paper_qa_impl(*, paper_id: str, question: str, deps: PaperQaDeps)
             "论文全文目录": _build_toc(chunks) if chunks else None,
             # 中文注释：切片不可用但有全文时，退回旧版语义——截断后的全文直接
             # 放进提示词（保留前 2/3 + 后 1/3），保证回答仍基于正文。
-            "论文全文": _truncate_fulltext(fallback_fulltext) if fallback_fulltext else None,
+            # 中文注释：上限按本次问答用的模型窗口算，不写死字符数。
+            "论文全文": (
+                _truncate_fulltext(fallback_fulltext, llm_material_char_limit(deps.llm))
+                if fallback_fulltext
+                else None
+            ),
             "论文摘要": abstract or None,
             "论文标题": str(entry.paper.get("title") or ""),
             "用户问题": question,
@@ -602,25 +608,25 @@ def _normalize_tool_calls(tool_calls: Any) -> list[JsonObject]:
 # 上下文截断（全文直接放进提示词的降级路径用）
 # ---------------------------------------------------------------------------
 
-# 切片缓存不可用但有全文时，塞进提示词的全文上限。
-QA_CONTEXT_MAX_CHARS = 30000
-
 # 全文截断时夹在前后两段中间的省略提示语。
 QA_TRUNCATION_MARKER = "[全文中间部分已省略]"
 
 
-def _truncate_fulltext(text: str) -> str:
+def _truncate_fulltext(text: str, max_chars: int) -> str:
     """全文超长时保留前 2/3 和后 1/3，中间用一行省略提示标注。
 
     中文注释：这条路径只在"全文在但切片缓存丢了"时使用——正常路径下模型
     通过 read_sections 按需取原文，根本不需要全文进提示词。
+
+    上限不写死：改造前固定 3 万字符，换个窗口大得多的模型就白白浪费额度，
+    换个窗口小的又会把提示词撑爆。现在按本次实际用的模型窗口算。
     """
 
-    if len(text) <= QA_CONTEXT_MAX_CHARS:
+    if len(text) <= max_chars:
         return text
     # 前段预算取 2/3，后段取剩下的 1/3，加起来正好是上限字符数。
-    front_size = QA_CONTEXT_MAX_CHARS * 2 // 3
-    back_size = QA_CONTEXT_MAX_CHARS - front_size
+    front_size = max_chars * 2 // 3
+    back_size = max_chars - front_size
     return (
         text[:front_size]
         + "\n"

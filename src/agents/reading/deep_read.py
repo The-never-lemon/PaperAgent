@@ -22,7 +22,12 @@ from urllib.parse import quote
 
 from src.llm.base import attach_reasoning, normalize_token_usage
 from src.llm.config import SystemConfig
+from src.agents.common.context_budget import llm_material_char_limit
 from src.models.deep_read import (
+    DEEP_READ_QUALITY_COMPLETE,
+    DEEP_READ_QUALITY_DEGRADED,
+    DEEP_READ_QUALITY_PARTIAL,
+    DEEP_READ_QUALITY_UNKNOWN,
     DEEP_READ_SOURCE_ABSTRACT,
     DEEP_READ_SOURCE_FULLTEXT,
     DeepReadReport,
@@ -83,10 +88,9 @@ _SENTENCE_END = re.compile(r"(?<=[。！？])|(?<=[.!?])(?=\s|$)")
 # 单块笔记最多保留多少字，超出截断。
 MAP_NOTE_MAX_CHARS = 500
 
-# reduce 输入（分段笔记拼成的总文本）最多保留多少字，超出按块序截断并标注省略。
-# 中文注释：替代按需拉取的更简方案——1M 窗口下直接放宽上限，绝大多数论文的
-# 全部笔记都能给到汇总阶段，"[部分内容已省略]"只在极端长文的兜底里出现。
-REDUCE_INPUT_MAX_CHARS = 150000
+# 中文注释：reduce 输入（分段笔记拼成的总文本）的上限不再写死一个字符数。
+# 改造前这里固定 15 万字符，注释里还写着"1M 窗口下直接放宽"，窗口一换就完全
+# 不成立了。现在按本次模型的窗口算，见 _reduce_input_limit。
 
 # 返回给工具调用方的 report_summary 截断长度。
 # 中文注释：300 → 1500。主 Agent 的工具结果上限也已放宽到 20000 字符，
@@ -203,7 +207,9 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
             "paper_id": paper_id,
             "source": cached_source,
             "fulltext_available": cached_fulltext,
-            "notice": _fulltext_notice(cached_fulltext, ""),
+            # 中文注释：命中的旧报告也要如实说清读了没有、读了几段，否则主 Agent
+            # 会把一份只读了 8 段的老报告当成"已完整精读"汇报给用户。
+            "notice": _fulltext_notice(cached_fulltext, "") + _coverage_notice(entry.deep_read),
             "report_summary": entry.deep_read.short_summary[:REPORT_SUMMARY_CHARS],
             "artifact_id": entry.deep_read.artifact_id,
             "cached": True,
@@ -238,6 +244,11 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
     payload: JsonObject | None = None
     chunks: list[Any] | None = None
     assets_dir: Path | None = None
+    # 这篇论文到底读了多少段（实施方案第 3 项）：总共切了几段、哪几段精读失败、
+    # 哪几段因为汇总输入太长被丢掉。摘要降级路径不切段，这三项保持 0 和空列表。
+    total_chunks = 0
+    failed_chunk_ids: list[str] = []
+    omitted_chunk_ids: list[str] = []
     # 中文注释：刚转出来的论文带着页面块。插图清单从这些块来。
     # 复用已经切好的正文时没有块，插图清单改从正文开头记下的那份来。
     layout_blocks: list[Any] | None = None
@@ -350,9 +361,11 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
 
         # 第八步：map 逐块精读。
         _check_cancellation(deps)
-        notes, map_input, map_output = await _map_chunks(deps, doc, chunks, focus)
+        notes, failed_chunk_ids, map_input, map_output = await _map_chunks(deps, doc, chunks, focus)
         total_input += map_input
         total_output += map_output
+        # 中文注释：切了几段从这里开始记，最后会写进报告，让用户看到"读了几段"。
+        total_chunks = len(chunks)
         # 全部片段都精读失败 → 硬失败，不降级。
         if not any(notes):
             return _fail(deps, "全部正文片段精读失败，无法汇总报告")
@@ -364,7 +377,9 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
             stage=DEEP_READ_STAGE,
             event_key=deps.event_key,
         )
-        reduce_content = _build_reduce_user_content(doc, notes, chunks, figure_notes)
+        reduce_content, omitted_chunk_ids = _build_reduce_user_content(
+            doc, notes, chunks, figure_notes, max_chars=_reduce_input_limit(deps)
+        )
         payload, reduce_input, reduce_output = await _run_reduce(deps, reduce_content)
         total_input += reduce_input
         total_output += reduce_output
@@ -389,8 +404,16 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
         if payload is None:
             return _fail(deps, "精读报告解析失败，无法生成报告")
 
-    # 第九步：组装 DeepReadReport（各字段从 payload 宽容取出）。
-    report = _assemble_report(paper_id, doc, source, payload)
+    # 第九步：组装 DeepReadReport（各字段从 payload 宽容取出，覆盖情况一并带上）。
+    report = _assemble_report(
+        paper_id,
+        doc,
+        source,
+        payload,
+        total_chunks=total_chunks,
+        failed_chunk_ids=failed_chunk_ids,
+        omitted_chunk_ids=omitted_chunk_ids,
+    )
 
     # 第十步：写产物（全文 Markdown + 报告 JSON），全部走 repo.write_artifact。
     _check_cancellation(deps)
@@ -477,7 +500,7 @@ async def _run_deep_read_impl(*, paper_id: str, focus: str, force: bool, deps: D
         "paper_id": paper_id,
         "source": source,
         "fulltext_available": fulltext_available,
-        "notice": _fulltext_notice(fulltext_available, fulltext_failure_reason),
+        "notice": _fulltext_notice(fulltext_available, fulltext_failure_reason) + _coverage_notice(report),
         "report_summary": report.short_summary[:REPORT_SUMMARY_CHARS],
         "artifact_id": report.artifact_id,
         "cached": False,
@@ -571,12 +594,14 @@ async def _map_chunks(
     doc: PaperDocument,
     chunks: "list[TextChunk]",
     focus: str,
-) -> tuple[list[str], int, int]:
-    """并发精读每个正文片段，返回 (每块笔记列表, 输入token, 输出token)。
+) -> tuple[list[str], list[str], int, int]:
+    """并发精读每个正文片段，返回 (每块笔记列表, 精读失败的片段编号, 输入token, 输出token)。
 
     用 asyncio.Semaphore 把并发压在 DEEP_READ_MAP_CONCURRENCY 内。
     读每一块时附带上一块末尾、下一块开头各一两句，方便看清跨段有没有接上。
-    单块失败（response.ok 为 False 或抛异常）→ 该块笔记记为空字符串，不中断整批。
+    单块失败（response.ok 为 False 或抛异常）→ 该块笔记记为空字符串、编号记进
+    失败列表，但不中断整批。中文说明：失败列表是"这篇论文到底读了几段"的唯一凭据，
+    报告的质量等级和要不要进长期记忆都看它，所以失败必须留痕，不能只留个空笔记。
     每完成一块更新进度"正在精读第 x/y 段"。
     """
 
@@ -589,8 +614,8 @@ async def _map_chunks(
     # 按片段编号找相邻块，读某一块时带上前后各一两句。
     chunks_by_id = {item.chunk_id: item for item in chunks}
 
-    async def _map_one(chunk: "TextChunk") -> str:
-        """精读单个正文片段，返回笔记文本（失败返回空字符串）。"""
+    async def _map_one(chunk: "TextChunk") -> "str | None":
+        """精读单个正文片段：成功返回笔记文本，失败返回 None。"""
 
         nonlocal completed, total_input, total_output
         async with semaphore:
@@ -621,12 +646,20 @@ async def _map_chunks(
                 # 非流式调用模型，温度设 0 追求稳定输出。
                 response = await deps.llm.provider.chat(messages, temperature=0)
             except Exception as exc:
-                # 单块调用异常不中断整批，只记日志并把这块笔记留空。
+                # 单块调用异常不中断整批，只记日志并把这块记成失败。
                 logger.warning(
                     "单块精读调用异常",
                     extra={"chunk_id": chunk.chunk_id, "error": str(exc)[:200]},
                 )
-                return ""
+                # 中文注释：异常这块连用量都拿不到，但进度计数还是要加，
+                # 否则进度会一直停在"第 x/y 段"不动。
+                completed += 1
+                deps.reporter.progress(
+                    f"正在精读第 {completed}/{total} 段",
+                    stage=DEEP_READ_STAGE,
+                    event_key=deps.event_key,
+                )
+                return None
             # 累加这块的 token 用量。
             usage = normalize_token_usage(response.usage)
             total_input += usage["input_tokens"]
@@ -638,11 +671,20 @@ async def _map_chunks(
                 stage=DEEP_READ_STAGE,
                 event_key=deps.event_key,
             )
-            # 模型返回不可用 → 这块笔记留空。
+            # 模型返回不可用 → 这块算失败。
             if not response.ok:
-                return ""
+                return None
             # 取笔记文本，超长截断到 MAP_NOTE_MAX_CHARS。
             note = (response.content or "").strip()
+            if not note:
+                # 中文注释：返回"成功"但一个字的笔记都没有，这一段等于没读到。
+                # 不把它算成失败的话，报告会标成"每一段都读到了"、写进长期记忆，
+                # 而汇总阶段拿到的只是一行空笔记——凭空多出一篇"完整精读"。
+                logger.warning(
+                    "单块精读返回空笔记，按未读到处理",
+                    extra={"chunk_id": chunk.chunk_id},
+                )
+                return None
             if len(note) > MAP_NOTE_MAX_CHARS:
                 # 中文注释：这里的截断是按字数位置硬切的，模型自己看不到这把刀，所以
                 # 提示词里"装不下时先保方法与实验数据"那句取舍根本无从执行——而表格片段
@@ -652,9 +694,17 @@ async def _map_chunks(
                 note = note[:MAP_NOTE_MAX_CHARS] + "\n[本段笔记超长已截断]"
             return note
 
-    # gather 保持顺序：返回的笔记列表和 chunks 一一对应。
-    notes = await asyncio.gather(*(_map_one(chunk) for chunk in chunks))
-    return list(notes), total_input, total_output
+    # gather 保持顺序：返回结果和 chunks 一一对应，按下标配回每段自己的笔记。
+    results = await asyncio.gather(*(_map_one(chunk) for chunk in chunks))
+    notes: list[str] = []
+    failed_chunk_ids: list[str] = []
+    for chunk, note in zip(chunks, results):
+        if note is None:
+            notes.append("")
+            failed_chunk_ids.append(chunk.chunk_id)
+        else:
+            notes.append(note)
+    return notes, failed_chunk_ids, total_input, total_output
 
 
 # ---------------------------------------------------------------------------
@@ -719,18 +769,34 @@ async def _run_reduce(
     return payload, total_input, total_output
 
 
+def _reduce_input_limit(deps: DeepReadDeps) -> int:
+    """算出这一步汇总输入最多允许多少字符。
+
+    中文注释：按本次精读用的模型窗口来定——大材料占窗口的一半，另一半留给模型
+    把整份报告写出来。窗口没配、供应商也没报时走保守上限，不再凭空假设 1M。
+    """
+
+    return llm_material_char_limit(deps.llm)
+
+
 def _build_reduce_user_content(
     doc: PaperDocument,
     notes: list[str],
     chunks: "list[TextChunk]",
     figure_notes: str = "",
+    *,
+    max_chars: int,
 ) -> str:
     """组装 reduce 阶段的用户消息：论文元数据 + 分段笔记 + 插图笔记。
 
     论文元数据包含标题、摘要（截 400 字）、作者。
     分段笔记拼成"笔记 i (chunk_id): 笔记内容"列表。
     插图笔记是模型读图得到的一段文字，没有图时为空、那一项就不出现。
-    总长超 REDUCE_INPUT_MAX_CHARS 时按块序保留前面块并追加"[部分内容已省略]"。
+    总长超 max_chars 时按块序保留前面块并追加"[部分内容已省略]"。
+
+    Returns:
+        (发给模型的 JSON 文本, 因为太长没进汇总的片段编号列表)。
+        中文说明：没进汇总的段落必须在报告里点名，否则读报告的人会以为整篇都读过了。
     """
 
     metadata = {
@@ -738,11 +804,13 @@ def _build_reduce_user_content(
         "摘要": (doc.abstract or "")[:REDUCE_ABSTRACT_CHARS],
         "作者": list(doc.authors),
     }
-    # 把每块笔记格式化成"笔记 i (chunk_id): 内容"。
-    note_lines = [
-        f"笔记 {i} ({chunk.chunk_id}): {note}"
-        for i, (note, chunk) in enumerate(zip(notes, chunks), 1)
-    ]
+    # 把每块笔记格式化成"笔记 i (chunk_id): 内容"，并让每一行记住自己属于哪一段，
+    # 后面按长度截断时才知道丢掉的到底是哪几段。
+    note_lines: list[str] = []
+    line_chunk_ids: list[str] = []
+    for index, (note, chunk) in enumerate(zip(notes, chunks), 1):
+        note_lines.append(f"笔记 {index} ({chunk.chunk_id}): {note}")
+        line_chunk_ids.append(chunk.chunk_id)
     figures = (figure_notes or "")[:REDUCE_FIGURE_NOTES_MAX_CHARS]
 
     def _serialize(lines: list[str], with_figures: bool = True) -> str:
@@ -754,20 +822,26 @@ def _build_reduce_user_content(
         return json.dumps(payload, ensure_ascii=False)
 
     text = _serialize(note_lines)
-    # 总长没超限制，直接返回。
-    if len(text) <= REDUCE_INPUT_MAX_CHARS:
-        return text
+    # 总长没超限制，整篇都进了汇总。
+    if len(text) <= max_chars:
+        return text, []
 
     # 总长超限：按块序从后往前删除，直到总长不超过限制。
-    while note_lines and len(_serialize(note_lines)) > REDUCE_INPUT_MAX_CHARS:
+    # 中文注释：删一行就把这一行对应的片段编号记下来——报告里的"汇总未纳入"那一栏
+    # 就是靠它填的，读者才知道缺的是哪几段，而不是只看到一句"部分内容已省略"。
+    omitted_chunk_ids: list[str] = []
+    while note_lines and len(_serialize(note_lines)) > max_chars:
         note_lines.pop()
+        omitted_chunk_ids.append(line_chunk_ids.pop())
+    # 中文注释：上面是从尾部一段段删的，倒回来才是原文顺序。
+    omitted_chunk_ids.reverse()
     # 中文注释：正文笔记砍光了还是超，说明插图笔记本身就太长，那就把它也去掉——
     # 宁可让模型少看到图，也不能让整段提示词超出模型的上下文。
-    if len(_serialize(note_lines)) > REDUCE_INPUT_MAX_CHARS:
-        return _serialize(note_lines, with_figures=False)
+    if len(_serialize(note_lines)) > max_chars:
+        return _serialize(note_lines, with_figures=False), omitted_chunk_ids
     # 追加省略提示，让模型知道有内容被截断了。
     note_lines.append("[部分内容已省略]")
-    return _serialize(note_lines)
+    return _serialize(note_lines), omitted_chunk_ids
 
 
 # ---------------------------------------------------------------------------
@@ -844,18 +918,46 @@ def _assemble_report(
     doc: PaperDocument,
     source: str,
     payload: JsonObject,
+    *,
+    total_chunks: int = 0,
+    failed_chunk_ids: "list[str] | None" = None,
+    omitted_chunk_ids: "list[str] | None" = None,
 ) -> DeepReadReport:
     """从模型输出的 payload 组装 DeepReadReport。
 
     各字段从 payload 宽容取出：字符串用 str()、列表逐项转 str、
     分数用 DimensionScore.from_dict（已做宽容解析）。
     overall_score 超范围截断到 0-100。
+
+    另外如实记下这篇论文读了多少段：total_chunks 一共切了几段、
+    failed_chunk_ids 哪几段精读失败、omitted_chunk_ids 哪几段因为汇总输入太长被丢掉，
+    并据此给出质量等级：
+      complete —— 全文路径，每一段都读到了、也都进了汇总；
+      partial  —— 全文路径，但至少有段落读取失败或没进汇总；
+      degraded —— 摘要降级路径，压根没读全文。
+    中文说明：拿到全文不等于读完整篇，所以 source（材料从哪来）和 quality（读得全不全）
+    必须分开记录，不能因为生成了报告就自动当成完整精读。
     """
+
+    failed = list(failed_chunk_ids or [])
+    omitted = list(omitted_chunk_ids or [])
+    read_chunks = max(0, total_chunks - len(failed))
+    if source != DEEP_READ_SOURCE_FULLTEXT:
+        quality = DEEP_READ_QUALITY_DEGRADED
+    elif total_chunks > 0 and not failed and not omitted:
+        quality = DEEP_READ_QUALITY_COMPLETE
+    else:
+        quality = DEEP_READ_QUALITY_PARTIAL
 
     return DeepReadReport(
         paper_id=paper_id,
         title=doc.title,
         source=source,
+        quality=quality,
+        total_chunks=total_chunks,
+        read_chunks=read_chunks,
+        failed_chunk_ids=failed,
+        omitted_chunk_ids=omitted,
         created_at=utc_now(),
         main_question=str(payload.get("main_question") or ""),
         methods=_safe_string_list(payload.get("methods")),
@@ -946,6 +1048,38 @@ def _fulltext_notice(fulltext_available: bool, reason: str) -> str:
     if reason:
         return f"该论文无法下载全文（{reason}），本报告基于标题和摘要生成，未通读全文。"
     return "该论文无法下载全文，本报告基于标题和摘要生成，未通读全文。"
+
+
+def _coverage_notice(report: DeepReadReport) -> str:
+    """生成"这篇论文到底读了多少段"的提示语，交给主 Agent 转告用户。
+
+    中文注释：拿到全文不等于每一段都读到了。有的段落模型调用失败，有的段落太长
+    被挤出汇总输入——这些都必须如实说出来，否则主 Agent 会把"读了 8 段"当成
+    "读完了"汇报给用户。逐段都读到、也都进了汇总时返回空字符串。
+    """
+
+    if report.quality == DEEP_READ_QUALITY_COMPLETE:
+        return ""
+    if report.quality == DEEP_READ_QUALITY_DEGRADED:
+        # 摘要降级的原因已经由 _fulltext_notice 说清楚了，这里不重复。
+        return ""
+    if report.quality == DEEP_READ_QUALITY_UNKNOWN:
+        return "这份精读报告没有记录逐段阅读情况（旧版本生成的报告），无法确认是否读完整篇。"
+    # 中文说明："读到"和"纳入汇总"是两回事：段落可能整段精读失败，也可能读到了
+    # 但因为汇总输入太长被丢掉。两者对读者的含义不同，分开说才不会被误解。
+    parts = [f"本篇共 {report.total_chunks} 段"]
+    if report.failed_chunk_ids:
+        parts.append(
+            f"成功读到 {report.read_chunks} 段（读取失败：" + "、".join(report.failed_chunk_ids) + "）"
+        )
+    else:
+        parts.append(f"成功读到 {report.read_chunks} 段")
+    if report.omitted_chunk_ids:
+        parts.append(
+            f"另有 {len(report.omitted_chunk_ids)} 段因汇总输入过长未纳入："
+            + "、".join(report.omitted_chunk_ids)
+        )
+    return "；".join(parts) + "。报告只覆盖已纳入汇总的内容，其余部分未经核实。"
 
 
 def _paper_document(payload: JsonObject) -> PaperDocument:

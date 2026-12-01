@@ -16,7 +16,8 @@
       "model_name": "deepseek-flash",
       "temperature": 0.3,
       "max_tokens": 32768,
-      "reasoning_effort": "none"
+      "reasoning_effort": "none",
+      "context_window_tokens": 1048576
     }
   }
 }

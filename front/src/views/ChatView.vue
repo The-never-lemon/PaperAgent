@@ -16,7 +16,7 @@
  * props/emits 契约与原 SessionWorkspaceView 保持一致，App.vue 无需改动。
  */
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
-import { Library, LoaderCircle } from "lucide-vue-next";
+import { ArrowDown, Library, LoaderCircle } from "lucide-vue-next";
 
 import {
   ApiRequestError,
@@ -28,6 +28,7 @@ import {
   subscribeSessionRun,
 } from "../api/sessions";
 import { fetchPaperReport, fetchWorkspace } from "../api/workspace";
+import type { TopicSuggestion } from "../api/topics";
 import AssistantBubble from "../components/chat/AssistantBubble.vue";
 import MathText from "../components/chat/MathText.vue";
 import ChatComposer from "../components/chat/ChatComposer.vue";
@@ -67,6 +68,7 @@ const props = defineProps<{
   sessions: SessionSummary[];
   selectedKey: string;
   creatingSession: boolean;
+  suggestedTopics: TopicSuggestion[];
 }>();
 
 const emit = defineEmits<{
@@ -83,6 +85,8 @@ const selectedTitle = ref("新的调研对话");
 const draft = ref("");
 const threadLoading = ref(false);
 const sending = ref(false);
+// 中文说明：上传完成前先不发送消息，避免助手保存工作区时盖掉刚上传的论文。
+const uploadingPaper = ref(false);
 const cancelling = ref(false);
 const activeRunId = ref<string | null>(null);
 const streamSource = ref<EventSource | null>(null);
@@ -128,15 +132,19 @@ const resizing = ref(false);
 // 中文说明：窄屏下右栏是盖在界面上的浮层，这个状态控制它是展开还是收起。
 // 宽屏时右栏一直在，这个状态不起作用（按钮也被 CSS 藏起来了）。
 const narrowPanelOpen = ref(false);
+const narrowQuery = window.matchMedia("(max-width: 1080px)");
+const isNarrowScreen = ref(narrowQuery.matches);
 
-// 中文说明：右栏只在「选了会话、且不在欢迎页」时才显示。
-const panelVisible = computed(() => Boolean(selectedSessionKey.value) && !showWelcome.value);
+/** 中文说明：屏幕变宽后关掉窄屏弹层，避免再缩小时意外弹出上一次的论文栏。 */
+function updateNarrowScreen(event: MediaQueryListEvent) {
+  isNarrowScreen.value = event.matches;
+  narrowPanelOpen.value = false;
+}
+narrowQuery.addEventListener("change", updateNarrowScreen);
 
 // 中文说明：这里只把宽度交给 CSS 变量。分成几栏由 CSS 根据 data-panel 标记去决定，
 // 这样窄屏的断点规则才能覆盖它 —— 内联样式会压过媒体查询，写在 style 里就压不动了。
-const layoutStyle = computed(() =>
-  panelVisible.value ? { "--panel-w": `${panelWidth.value}px` } : {},
-);
+const layoutStyle = computed(() => ({ "--panel-w": `${panelWidth.value}px` }));
 
 /** 中文说明：读取上次存的右栏宽度。读出来不对劲（比如被手动改坏了）就回到默认值。 */
 function readStoredPanelWidth() {
@@ -372,19 +380,8 @@ function asReview(message: UISessionMessage): ReviewCardPayload | null {
 // 会话切换与历史恢复
 // ---------------------------------------------------------------------------
 
-watch(
-  () => props.selectedKey,
-  async (sessionKey) => {
-    if (!sessionKey) {
-      resetToBlankWorkspace();
-      return;
-    }
-    await selectSession(sessionKey);
-  },
-  { immediate: true },
-);
-
 onBeforeUnmount(() => {
+  narrowQuery.removeEventListener("change", updateNarrowScreen);
   sessionLoadAbort?.abort();
   closeStream(true);
   // 中文说明：组件卸载时把排队中的渲染取消掉，免得它下一帧去动已经销毁的组件状态。
@@ -678,7 +675,7 @@ function retryTurn(turnId: string | null) {
  */
 async function submitMessage(presetContent?: string, resumeThreadId?: string) {
   const content = (presetContent ?? draft.value).trim();
-  if (!content || sending.value || isRunning.value) {
+  if (!content || sending.value || isRunning.value || uploadingPaper.value) {
     return;
   }
 
@@ -865,7 +862,7 @@ async function handleRunFinished(sessionKey: string, event: SessionRuntimeEvent)
   }
 }
 
-/** 若当前还没有活动会话，自动创建一个再继续提交。 */
+/** 若当前还没有活动会话，先创建空会话。上传也复用这里，不会发送消息或调用模型。 */
 async function ensureActiveSession() {
   if (selectedSessionKey.value) {
     return selectedSessionKey.value;
@@ -875,6 +872,8 @@ async function ensureActiveSession() {
   selectedSessionKey.value = payload.session.key;
   emit("update:selectedKey", payload.session.key);
   emit("refreshSessions");
+  // 中文说明：先显示空工作区；即使随后上传失败，页面也能正常重试，不会一直显示加载中。
+  await refreshWorkspacePapers();
   return payload.session.key;
 }
 
@@ -953,6 +952,8 @@ function emptyThreadFromSummary(summary: SessionSummary): SessionThread {
     artifacts: [],
     has_pending_tool_calls: false,
     run_started_at: summary.run_started_at,
+    // 刚建出来的空会话还没有任何运行。
+    active_run_id: null,
   };
 }
 
@@ -1181,24 +1182,40 @@ function handleError(error: unknown, title: string) {
   const description = error instanceof Error ? error.message : "未知错误";
   pushToast({ tone: "error", title, description });
 }
+
+// 中文说明：第一次恢复会话会立刻关闭旧连接，所以要等上面的计时器等变量都准备好再开始。
+// 如果把这段放在变量声明前，从设置页回到对话页时就可能因访问尚未初始化的变量而报错。
+watch(
+  () => props.selectedKey,
+  async (sessionKey) => {
+    if (!sessionKey) {
+      resetToBlankWorkspace();
+      return;
+    }
+    await selectSession(sessionKey);
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
   <section class="page-shell chat-view-shell">
-    <header v-if="!showWelcome" class="chat-view-header">
+    <!-- 中文说明：欢迎页也保留论文按钮，手机上尚未聊天时也能展开工作区上传。 -->
+    <header class="chat-view-header" :inert="isNarrowScreen && narrowPanelOpen ? true : undefined">
       <!-- 中文说明：这个按钮只在窄屏出现（宽屏右栏一直在，不需要开关）。 -->
       <button
         type="button"
         class="panel-toggle-narrow"
         :aria-expanded="narrowPanelOpen"
+        aria-controls="paper-library"
         @click="narrowPanelOpen = !narrowPanelOpen"
       >
         <Library :size="15" />
-        <span>论文</span>
+        <span>文献{{ workspaceSnapshot?.papers.length ? ` ${workspaceSnapshot.papers.length}` : '' }}</span>
       </button>
       <div class="chat-view-heading">
         <h1>{{ selectedTitle }}</h1>
-        <p>多轮对话式论文调研：检索、筛选、评价、精读、追问与综述都由助手按需执行。</p>
+        <p>{{ showWelcome ? '从一个问题开始，找到值得读的论文。' : '检索文献、比较方法，继续深入你的研究。' }}</p>
       </div>
       <div class="chat-view-status">
         <LoaderCircle v-if="isRunning" class="spinning" :size="15" />
@@ -1209,11 +1226,11 @@ function handleError(error: unknown, title: string) {
     <div
       class="chat-main-layout"
       :style="layoutStyle"
-      :data-panel="panelVisible ? 'true' : undefined"
+      data-panel="true"
       :data-narrow-open="narrowPanelOpen ? 'true' : undefined"
       :data-resizing="resizing"
     >
-      <div class="chat-column">
+      <div class="chat-column" :inert="isNarrowScreen && narrowPanelOpen ? true : undefined">
         <!-- 中文说明：这条按钮放在滚动区外面，看最新回复时也能直接点。
              点完停在新加载的更早内容上，不用先滚回底部再往上抠。 -->
         <button
@@ -1230,11 +1247,12 @@ function handleError(error: unknown, title: string) {
               v-model="draft"
               variant="welcome"
               heading="今天想调研什么方向？"
-              helper-text="用一句话写下你想搞清楚的问题。助手会去检索论文、做成卡片，再陪你筛选、精读和追问。"
+              helper-text="写下你的研究问题。一起寻找文献、读懂方法，再梳理成清晰的研究脉络。"
               placeholder="例如：帮我调研 LLM 推理优化的最新论文"
               :rows="2"
+              :suggested-topics="props.suggestedTopics"
               :running="isRunning"
-              :sending="sending || props.creatingSession"
+              :sending="sending || props.creatingSession || uploadingPaper"
               :cancellable="Boolean(activeRunId)"
               :cancelling="cancelling"
               :status-text="sending || isRunning || cancelling ? statusText : ''"
@@ -1271,6 +1289,7 @@ function handleError(error: unknown, title: string) {
                   v-else-if="message.kind === 'paper_list' && asPaperList(message)"
                   :payload="asPaperList(message)!"
                   :readable-paper-ids="readablePaperIds"
+                  :workspace-papers="workspacePapers"
                   :busy="isRunning || sending"
                   @deep-read="requestDeepRead"
                   @open-report="openReportForPaper"
@@ -1319,7 +1338,7 @@ function handleError(error: unknown, title: string) {
           v-if="!showWelcome"
           v-model="draft"
           :running="isRunning"
-          :sending="sending || props.creatingSession"
+          :sending="sending || props.creatingSession || uploadingPaper"
           :cancellable="Boolean(activeRunId)"
           :cancelling="cancelling"
           :status-text="statusText"
@@ -1335,14 +1354,15 @@ function handleError(error: unknown, title: string) {
         class="scroll-to-bottom-button"
         @click="scrollToBottomManual"
         title="回到底部"
+        aria-label="查看最新回复"
+        :inert="isNarrowScreen && narrowPanelOpen ? true : undefined"
       >
-        ↓
+        <ArrowDown :size="17" />
       </button>
 
       <!-- 中文说明：右栏的拖拽把手，只有右栏真的显示出来时才出现。
            按住左右拖动可以调整论文工作区的宽度，双击恢复成默认的 320px。 -->
       <button
-        v-if="selectedSessionKey && !showWelcome"
         type="button"
         class="panel-resizer"
         aria-label="拖拽调整论文工作区宽度"
@@ -1351,14 +1371,20 @@ function handleError(error: unknown, title: string) {
         @dblclick="resetPanelWidth"
       ></button>
 
+      <!-- 中文说明：没有消息、甚至没有会话时也显示上传入口；选好 PDF 后才创建空会话。 -->
+      <button v-if="isNarrowScreen && narrowPanelOpen" class="paper-panel-backdrop" type="button" tabindex="-1" aria-label="关闭研究文献" @click="narrowPanelOpen = false"></button>
       <PaperLibraryPanel
-        v-if="selectedSessionKey && !showWelcome"
+        :narrow="isNarrowScreen"
+        :open="narrowPanelOpen"
         :session-key="selectedSessionKey"
+        :ensure-session="ensureActiveSession"
         :snapshot="workspaceSnapshot"
-        :busy="isRunning || sending"
+        :busy="isRunning || sending || threadLoading || props.creatingSession"
+        @close="narrowPanelOpen = false"
+        @uploading-changed="uploadingPaper = $event"
         @request-deep-read="(paperId) => requestDeepReadById(paperId)"
         @open-report="openReportById"
-        @workspace-changed="refreshWorkspacePapers"
+        @workspace-changed="(sessionKey) => { if (sessionKey === selectedSessionKey) refreshWorkspacePapers(); }"
       />
     </div>
 

@@ -15,7 +15,7 @@ import { computed, ref } from "vue";
 import { BookOpenCheck, ChevronDown, ExternalLink, FileText } from "lucide-vue-next";
 
 import { pickPaperLink } from "../../lib/paper-link";
-import type { ChatPaperCard, PaperListPayload } from "../../types/chat";
+import type { ChatPaperCard, PaperListPayload, WorkspacePaperItem } from "../../types/chat";
 import MathText from "./MathText.vue";
 
 defineOptions({ name: "PaperCardGroup" });
@@ -24,6 +24,8 @@ const props = defineProps<{
   payload: PaperListPayload;
   /** 当前会话里已经精读过、可以直接打开报告的论文编号集合。 */
   readablePaperIds?: Set<string>;
+  /** 中文说明：工作区保存完整摘要。历史消息里的卡片只有节选时，也能从这里读到完整内容。 */
+  workspacePapers?: Map<string, WorkspacePaperItem>;
   /** 运行中禁用卡片按钮，避免一次 run 里塞进多条指令。 */
   busy?: boolean;
 }>();
@@ -34,6 +36,13 @@ const emit = defineEmits<{
 }>();
 
 const isEvaluate = computed(() => props.payload.action === "evaluate");
+
+// 中文说明：论文详情以工作区里的完整摘要为准；刚收到检索结果、详情尚未返回时，
+// 先使用卡片自带的摘要。直接补到展示数据里，不额外请求，也不修改历史消息。
+const papers = computed(() => props.payload.papers.map((paper) => ({
+  ...paper,
+  abstract: props.workspacePapers?.get(paper.paper_id)?.abstract || paper.abstract,
+})));
 
 const headerText = computed(() => {
   if (isEvaluate.value) {
@@ -60,6 +69,15 @@ function statusLabel(status?: string) {
   if (status === "deep_read") return "已精读";
   if (status === "evaluated") return "已评价";
   return "未评价";
+}
+
+/** 中文说明：来源显示正式名称，不把程序里的下划线编号直接放到论文条目上。 */
+function sourceLabel(source?: string) {
+  if (source === "semantic_scholar") return "Semantic Scholar";
+  if (source === "arxiv") return "arXiv";
+  if (source === "openalex") return "OpenAlex";
+  if (source === "local") return "本地上传";
+  return source || "未知来源";
 }
 
 // 中文说明：哪几篇的摘要被用户点开了。默认只显示收起的纯文本，
@@ -91,21 +109,28 @@ function originalLink(paper: ChatPaperCard) {
         <code v-if="payload.query" class="paper-card-group-query"><MathText :text="payload.query" /></code>
       </header>
       <div class="paper-card-grid">
-        <article v-for="paper in payload.papers" :key="paper.paper_id" class="paper-card">
-          <header class="paper-card-title-row">
-            <h4 class="paper-card-title" :title="paper.title"><MathText :text="paper.title" /></h4>
+        <article v-for="paper in papers" :key="paper.paper_id" class="paper-card">
+          <!-- 中文说明：来源和阅读状态放在卡片顶部；评分靠右，不挤占论文标题的行宽。 -->
+          <div class="paper-card-context">
+            <div class="paper-card-state">
+              <span class="paper-source-badge">{{ sourceLabel(paper.source) }}</span>
+              <span v-if="paper.recalled" class="paper-memory-badge">历史精读</span>
+              <span class="paper-status-badge">{{ statusLabel(paper.status) }}</span>
+            </div>
             <span v-if="paper.score !== null && paper.score !== undefined" class="paper-score" :data-tone="scoreTone(paper.score)">
               {{ paper.score }} 分
             </span>
+          </div>
+          <header class="paper-card-title-row">
+            <h4 class="paper-card-title" :title="paper.title"><MathText :text="paper.title" /></h4>
           </header>
+          <!-- 中文说明：作者单独占一行，年份与发表位置在下面，避免一串小字挤在同一行。 -->
           <p class="paper-card-meta">
-            <span v-if="paper.authors?.length">{{ paper.authors.slice(0, 3).join(", ") }}{{ paper.authors.length > 3 ? " 等" : "" }}</span>
+            <span v-if="paper.authors?.length" class="paper-card-authors" :title="paper.authors.join(', ')">{{ paper.authors.slice(0, 3).join(", ") }}{{ paper.authors.length > 3 ? " 等" : "" }}</span>
             <span v-if="paper.year">{{ paper.year }}</span>
             <span v-if="paper.venue">{{ paper.venue }}</span>
-            <span class="paper-source-badge">{{ paper.source || "未知来源" }}</span>
-            <span v-if="paper.recalled" class="paper-memory-badge">历史精读</span>
-            <span class="paper-status-badge">{{ statusLabel(paper.status) }}</span>
           </p>
+          <div v-if="paper.abstract" class="paper-card-abstract-heading">{{ isAbstractExpanded(paper.paper_id) ? '摘要' : '摘要节选' }}</div>
           <p v-if="paper.abstract && isAbstractExpanded(paper.paper_id)" class="paper-card-abstract is-expanded">
             <MathText :text="paper.abstract" />
           </p>
@@ -118,7 +143,7 @@ function originalLink(paper: ChatPaperCard) {
             @click="toggleAbstract(paper.paper_id)"
           >
             <ChevronDown :size="12" :class="{ expanded: isAbstractExpanded(paper.paper_id) }" />
-            <span>{{ isAbstractExpanded(paper.paper_id) ? "收起摘要" : "展开摘要" }}</span>
+            <span>{{ isAbstractExpanded(paper.paper_id) ? "收起摘要" : "展开完整摘要" }}</span>
           </button>
           <footer class="paper-card-actions">
             <button
@@ -136,7 +161,7 @@ function originalLink(paper: ChatPaperCard) {
               class="paper-card-action"
               @click="emit('openReport', paper)"
             >
-              <FileText :size="14" /> 报告
+              <FileText :size="14" /> 查看报告
             </button>
             <a
               v-if="originalLink(paper)"

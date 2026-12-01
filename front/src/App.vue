@@ -1,11 +1,12 @@
 <!-- 文件作用：作为前端外壳，管理左侧会话栏、页面路由、全局提示和启动数据。 -->
 
 <script setup lang="ts">
-import { AlertCircle, LoaderCircle } from "lucide-vue-next";
-import { computed, onMounted, ref, watch } from "vue";
+import { AlertCircle, LoaderCircle, Menu } from "lucide-vue-next";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 
 import { createSession, deleteSession, listSessions } from "./api/sessions";
+import { fetchTopicSuggestions, type TopicSuggestion } from "./api/topics";
 import AppSidebar from "./components/AppSidebar.vue";
 import ToastStack from "./components/ToastStack.vue";
 import { pushToast } from "./stores/notifications";
@@ -15,17 +16,81 @@ const route = useRoute();
 const router = useRouter();
 
 const sidebarCollapsed = ref(localStorage.getItem("pa.sidebar.collapsed") === "1");
+// 中文说明：手机上导航改成可以关闭的侧栏，不占用聊天宽度；桌面的收起习惯单独保留。
+const mobileQuery = window.matchMedia("(max-width: 720px)");
+const mobileViewport = ref(mobileQuery.matches);
+const mobileNavOpen = ref(false);
+const menuButton = ref<HTMLButtonElement | null>(null);
+
+function updateMobileViewport(event: MediaQueryListEvent) {
+  mobileViewport.value = event.matches;
+  mobileNavOpen.value = false;
+}
+
+/** 中文说明：打开导航后把键盘光标移入侧栏，关闭后还给菜单按钮。 */
+async function toggleMobileNav() {
+  mobileNavOpen.value = !mobileNavOpen.value;
+  await nextTick();
+  if (mobileNavOpen.value) {
+    // 中文说明：等侧栏从隐藏变为可见后再聚焦，浏览器会忽略对隐藏按钮的聚焦请求。
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("#workspace-navigation button")?.focus());
+  } else {
+    menuButton.value?.focus();
+  }
+}
+
+function closeMobileNav() {
+  if (mobileNavOpen.value) {
+    mobileNavOpen.value = false;
+    menuButton.value?.focus();
+  }
+}
+
+/** 中文说明：手机导航打开时，Tab 只在导航内移动，避免光标跑到被遮住的页面。 */
+function handleNavKeydown(event: KeyboardEvent) {
+  if (!mobileViewport.value || !mobileNavOpen.value || event.key !== "Tab") return;
+  const items = (event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>("button:not(:disabled), a, [tabindex='0']");
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last?.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first?.focus();
+  }
+}
+
+watch(() => route.name, closeMobileNav);
 const sessions = ref<SessionSummary[]>([]);
 const sessionsLoading = ref(false);
 const creatingSession = ref(false);
 const selectedSessionKey = ref("");
 const pendingRemovalSession = ref<SessionSummary | null>(null);
 const deletingSession = ref(false);
+const suggestedTopics = ref<TopicSuggestion[]>([]);
+let topicsTimer = 0;
+let appDisposed = false;
+
+/** 中文说明：页面只读取推荐。启动提炼尚未完成时再读一次，这些查询不会调用模型。 */
+async function loadTopicSuggestions() {
+  try {
+    const payload = await fetchTopicSuggestions();
+    if (appDisposed) return;
+    suggestedTopics.value = payload.topics;
+    if (payload.status === "loading") {
+      topicsTimer = window.setTimeout(loadTopicSuggestions, 2000);
+    }
+  } catch {
+    // 中文说明：推荐接口暂时不可用时保留默认示例，不弹提示打断用户。
+  }
+}
 
 const workspaceBindings = computed(() => ({
   sessions: sessions.value,
   selectedKey: selectedSessionKey.value,
   creatingSession: creatingSession.value,
+  suggestedTopics: suggestedTopics.value,
   "onUpdate:selectedKey": selectSession,
   onRefreshSessions: handleRefreshSessions,
 }));
@@ -35,7 +100,15 @@ watch(sidebarCollapsed, (value) => {
 });
 
 onMounted(async () => {
+  mobileQuery.addEventListener("change", updateMobileViewport);
+  void loadTopicSuggestions();
   await refreshSessions(true);
+});
+
+onBeforeUnmount(() => {
+  mobileQuery.removeEventListener("change", updateMobileViewport);
+  appDisposed = true;
+  window.clearTimeout(topicsTimer);
 });
 
 /**
@@ -75,6 +148,8 @@ async function createNewSession() {
     return;
   }
 
+  closeMobileNav();
+
   creatingSession.value = true;
   try {
     const payload = await createSession();
@@ -90,6 +165,7 @@ async function createNewSession() {
 
 /** 中文注释：用户在左侧历史里点某条记录时，记录 key，并确保右侧显示会话工作台页面。 */
 async function selectSession(sessionKey: string) {
+  closeMobileNav();
   if (!sessionKey) {
     selectedSessionKey.value = "";
     return;
@@ -174,19 +250,30 @@ function handleError(error: unknown, title: string) {
 </script>
 
 <template>
-  <div class="app-shell" :data-collapsed="sidebarCollapsed">
+  <div class="app-shell" :data-collapsed="sidebarCollapsed" :data-mobile-nav="mobileNavOpen" @keydown.esc="closeMobileNav">
+    <header class="mobile-app-bar">
+      <button ref="menuButton" class="icon-button" type="button" aria-label="打开研究导航" aria-controls="workspace-navigation" :aria-expanded="mobileNavOpen" @click="toggleMobileNav">
+        <Menu :size="20" />
+      </button>
+      <img src="/logo.svg?v=2" alt="" width="26" height="26" />
+      <strong>PaperAgent</strong>
+      <span>{{ route.name === 'settings' ? '系统设置' : '研究工作台' }}</span>
+    </header>
+    <button v-if="mobileNavOpen" class="mobile-nav-backdrop" type="button" aria-label="关闭研究导航" tabindex="-1" @click="closeMobileNav"></button>
     <AppSidebar
-      :collapsed="sidebarCollapsed"
+      :collapsed="sidebarCollapsed && !mobileViewport"
+      :inert="mobileViewport && !mobileNavOpen ? true : undefined"
       :sessions="sessions"
       :selected-key="selectedSessionKey"
       :loading-sessions="sessionsLoading"
       :creating-session="creatingSession"
-      @toggle="sidebarCollapsed = !sidebarCollapsed"
+      @toggle="mobileViewport ? closeMobileNav() : sidebarCollapsed = !sidebarCollapsed"
+      @keydown="handleNavKeydown"
       @create-session="createNewSession"
       @select-session="selectSession"
       @remove-session="requestSessionRemoval"
     />
-    <main class="app-main">
+    <main id="main-content" class="app-main" :inert="mobileViewport && mobileNavOpen ? true : undefined">
       <RouterView v-slot="{ Component }">
         <component
           :is="Component"

@@ -137,15 +137,15 @@ const healthCards = computed(() => {
   const agentCount = agents.value.length;
   return [
     {
-      label: "已配置 Provider",
+      label: "已配置服务商",
       value: `${readyProviders}/${providerCount || 0}`,
-      detail: "用于模型调用的上游连接",
+      detail: "已保存连接信息的模型服务",
       icon: ShieldCheck,
     },
     {
-      label: "智能体",
+      label: "调研助手",
       value: String(agentCount),
-      detail: "可直接参与编排的模型配置",
+      detail: "用于论文检索、阅读与写作的助手",
       icon: Bot,
     },
   ];
@@ -286,11 +286,11 @@ async function submitProvider() {
     primeEditors();
     pushToast({
       tone: "success",
-      title: "Provider 已保存",
+      title: "服务商已保存",
       description: `${selectedProviderName.value} 的连接配置已更新。`,
     });
   } catch (error) {
-    handleError(error, "保存 Provider 失败");
+    handleError(error, "保存服务商失败");
   } finally {
     savingProvider.value = false;
   }
@@ -303,7 +303,7 @@ async function createProvider() {
     pushToast({
       tone: "error",
       title: "缺少创建参数",
-      description: "请填写 Provider ID，并选择一种 Provider 类型。",
+      description: "请填写服务商编号，并选择一种接口类型。",
     });
     return;
   }
@@ -326,11 +326,11 @@ async function createProvider() {
     primeEditors();
     pushToast({
       tone: "success",
-      title: "Provider 已创建",
+      title: "服务商已创建",
       description: `${name} 已加入当前配置。`,
     });
   } catch (error) {
-    handleError(error, "创建 Provider 失败");
+    handleError(error, "创建服务商失败");
   }
 }
 
@@ -340,7 +340,7 @@ async function deleteCurrentProvider() {
     return;
   }
   const confirmed = window.confirm(
-    `确定删除 Provider「${name}」吗？\n引用它的智能体会一起被删除。`,
+    `确定删除服务商「${name}」吗？\n引用它的智能体会一起被删除。`,
   );
   if (!confirmed) {
     return;
@@ -355,11 +355,11 @@ async function deleteCurrentProvider() {
     primeEditors();
     pushToast({
       tone: "success",
-      title: "Provider 已删除",
+      title: "服务商已删除",
       description: `${name} 及其相关配置已从当前配置中移除。`,
     });
   } catch (error) {
-    handleError(error, "删除 Provider 失败");
+    handleError(error, "删除服务商失败");
   } finally {
     deletingProvider.value = false;
   }
@@ -648,10 +648,9 @@ function handleError(error: unknown, title: string) {
   <section class="page-shell settings-page">
     <header class="hero-card">
       <div class="hero-copy">
-        <h1>系统配置工作台</h1>
+        <h1>系统设置</h1>
         <p>
-          用一个干净的控制台统一管理模型上游与智能体配置。
-          每次保存都会即时落盘，下一次请求直接生效。
+          连接你的模型服务，为论文调研准备好助手。保存后，新的请求会使用最新配置。
         </p>
       </div>
       <div class="hero-actions">
@@ -672,6 +671,13 @@ function handleError(error: unknown, title: string) {
     </section>
 
     <template v-else-if="settings">
+      <!-- 中文说明：首次配置按真实使用顺序说明，每项可直接跳到对应表单。 -->
+      <ol class="settings-setup" aria-label="首次配置顺序">
+        <li><a href="#model-connections"><strong>连接模型服务</strong><span>填写服务地址与 API Key</span></a></li>
+        <li><a href="#agent-models"><strong>选择助手模型</strong><span>保存调研助手使用的模型</span></a></li>
+        <li><a href="#agent-models"><strong>测试连通性</strong><span>确认成功后开始调研</span></a></li>
+      </ol>
+
       <section class="metrics-grid">
         <article v-for="card in healthCards" :key="card.label" class="metric-card">
           <div class="metric-icon"><component :is="card.icon" :size="20" /></div>
@@ -682,16 +688,16 @@ function handleError(error: unknown, title: string) {
         </article>
       </section>
 
-      <section class="panel-section">
+      <section id="model-connections" class="panel-section">
         <div class="section-heading">
           <div>
-            <h2>模型提供商配置</h2>
-            <p>Provider 类型来自后端接口，当前参数直接回填自配置文件。</p>
+            <h2>模型服务</h2>
+            <p>选择服务商，填写密钥和地址，然后保存。</p>
           </div>
           <div class="heading-meta">
             <StatusPill
               :tone="settings.requires_restart ? 'warning' : 'success'"
-              :label="settings.requires_restart ? '需要重启' : '热生效'"
+              :label="settings.requires_restart ? '需要重启' : '保存后生效'"
             />
             <StatusPill tone="neutral" :label="`${providerCompletion}% 完整度`" />
           </div>
@@ -700,7 +706,7 @@ function handleError(error: unknown, title: string) {
         <div class="provider-stage">
           <aside class="provider-rail">
             <div class="provider-list-header">
-              <strong>Provider 列表</strong>
+              <strong>服务商</strong>
               <button
                 class="button secondary provider-add-button"
                 type="button"
@@ -708,7 +714,7 @@ function handleError(error: unknown, title: string) {
                 @click="startCreatingProvider"
               >
                 <Plus :size="15" />
-                新增 Provider
+                新增服务商
               </button>
             </div>
 
@@ -735,8 +741,8 @@ function handleError(error: unknown, title: string) {
             <div class="provider-header-row">
               <div>
                 <template v-if="isCreatingProvider">
-                  <h3>新增 Provider</h3>
-                  <p>在右侧完成初始化，保存后会加入 Provider 列表。</p>
+                  <h3>新增服务商</h3>
+                  <p>填写连接信息，保存后即可为助手选择此服务商。</p>
                 </template>
                 <template v-else>
                   <h3>{{ selectedProvider?.label }}</h3>
@@ -750,7 +756,7 @@ function handleError(error: unknown, title: string) {
                   </button>
                   <button class="button primary" type="button" :disabled="savingProvider" @click="createProvider">
                     <Save :size="16" />
-                    创建 Provider
+                    创建服务商
                   </button>
                 </template>
                 <template v-else>
@@ -765,7 +771,7 @@ function handleError(error: unknown, title: string) {
                   </button>
                   <button class="button primary" type="button" :disabled="savingProvider" @click="submitProvider">
                     <Save :size="16" />
-                    保存 Provider
+                    保存服务商
                   </button>
                   <button
                     class="button danger"
@@ -774,7 +780,7 @@ function handleError(error: unknown, title: string) {
                     @click="deleteCurrentProvider"
                   >
                     <Trash2 :size="16" />
-                    删除 Provider
+                    删除服务商
                   </button>
                 </template>
               </div>
@@ -782,7 +788,7 @@ function handleError(error: unknown, title: string) {
 
             <div class="form-grid provider-form-grid">
               <label v-if="isCreatingProvider" class="field-group">
-                <span>Provider ID</span>
+                <span>服务商编号</span>
                 <input
                   v-model="creatingProvider.name"
                   class="field"
@@ -792,7 +798,7 @@ function handleError(error: unknown, title: string) {
               </label>
 
               <label class="field-group">
-                <span>Provider 类型</span>
+                <span>接口类型</span>
                 <select v-model="providerBackend" class="field">
                   <option
                     v-for="item in providerTypes"
@@ -805,7 +811,7 @@ function handleError(error: unknown, title: string) {
               </label>
 
               <label class="field-group">
-                <span>API Key 环境变量</span>
+                <span>密钥环境变量（可选）</span>
                 <input
                   v-model="providerDraft.api_key_env"
                   class="field"
@@ -815,13 +821,13 @@ function handleError(error: unknown, title: string) {
               </label>
 
               <label class="field-group field-group-wide">
-                <span>API Key</span>
+                <span>API Key 密钥</span>
                 <div class="field-inline">
                   <input
                     v-model="providerDraft.api_key"
                     class="field"
                     :type="showApiKey ? 'text' : 'password'"
-                    placeholder="输入可用于该 Provider 的密钥"
+                    placeholder="输入该服务商提供的 API Key"
                   />
                   <button class="button secondary compact" type="button" @click="showApiKey = !showApiKey">
                     {{ showApiKey ? "隐藏" : "显示" }}
@@ -830,7 +836,7 @@ function handleError(error: unknown, title: string) {
               </label>
 
               <label class="field-group field-group-wide">
-                <span>API Base URL</span>
+                <span>服务地址</span>
                 <input
                   v-model="providerDraft.api_base"
                   class="field"
@@ -839,32 +845,38 @@ function handleError(error: unknown, title: string) {
                 />
               </label>
 
-              <label class="field-group field-group-wide">
-                <span>Extra Headers</span>
+              <!-- 中文说明：额外请求参数只在少数服务商需要时使用，默认收起，让首次配置更清楚。 -->
+              <details class="settings-advanced field-group-wide">
+                <summary>高级连接参数 <span>按服务商要求填写，通常无需修改</span></summary>
+                <div class="form-grid">
+              <label class="field-group">
+                <span>额外请求头（JSON）</span>
                 <textarea
                   v-model="providerDraft.extra_headers"
                   class="field textarea"
-                  rows="7"
+                  rows="4"
                   spellcheck="false"
                 />
               </label>
 
-              <label class="field-group field-group-wide">
-                <span>Extra Body</span>
+              <label class="field-group">
+                <span>额外请求参数（JSON）</span>
                 <textarea
                   v-model="providerDraft.extra_body"
                   class="field textarea"
-                  rows="7"
+                  rows="4"
                   spellcheck="false"
                 />
               </label>
+                </div>
+              </details>
             </div>
 
             <template v-if="!isCreatingProvider && selectedProvider">
               <div class="provider-footer">
                 <div class="mini-note">
                   <p>
-                    目录抓取只用于辅助选择模型名，不能代表当前智能体配置已经真实可调用。
+                    模型目录帮助你选择模型；是否可用，请在下方调研助手中测试连通性。
                   </p>
                 </div>
                 <StatusPill
@@ -894,14 +906,14 @@ function handleError(error: unknown, title: string) {
         </div>
       </section>
 
-      <section class="panel-section">
+      <section id="agent-models" class="panel-section">
         <div class="section-heading">
           <div>
-            <h2>智能体配置</h2>
-            <p>以表格管理大量智能体，并为每个智能体提供独立的连通性测试入口。</p>
+            <h2>调研助手</h2>
+            <p>选择服务商与模型，保存后点击“测试连通性”，确认助手可以正常回答。</p>
           </div>
           <div class="heading-meta">
-            <StatusPill tone="neutral" :label="`${agents.length} agents`" />
+            <StatusPill tone="neutral" :label="`${agents.length} 位助手`" />
             <button class="button secondary" type="button" @click="startCreatingAgent">
               <Plus :size="15" />
               新增智能体
@@ -914,7 +926,7 @@ function handleError(error: unknown, title: string) {
             <thead>
               <tr>
                 <th>名称</th>
-                <th>依赖 Provider</th>
+                <th>模型服务商</th>
                 <th>依赖模型</th>
                 <th>简要描述</th>
                 <th>连通性</th>
@@ -993,7 +1005,7 @@ function handleError(error: unknown, title: string) {
               <input v-model="agentDraft.label" class="field" type="text" />
             </label>
             <label class="field-group">
-              <span>Provider</span>
+              <span>模型服务商</span>
               <select v-model="agentDraft.provider" class="field">
                 <option v-for="provider in providers" :key="provider.name" :value="provider.name">
                   {{ provider.label }}
@@ -1040,7 +1052,7 @@ function handleError(error: unknown, title: string) {
               @click="fetchModels(agentDraft.provider)"
             >
               <RefreshCw :size="16" />
-              刷新该 Provider 模型
+              刷新服务商模型
             </button>
           </div>
         </div>
@@ -1049,7 +1061,7 @@ function handleError(error: unknown, title: string) {
     </template>
 
     <footer class="page-footer">
-      <span>Minimal control surface for papers agents runtime.</span>
+      <span>PaperAgent · 模型连接与调研助手</span>
       <span>{{ currentYear() }}</span>
     </footer>
   </section>

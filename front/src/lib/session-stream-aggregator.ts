@@ -11,7 +11,7 @@ import type {
   UIRuntimeTimelineEvent,
   UISessionMessage,
 } from "../types/sessions";
-import { createRandomId } from "./random-id";
+import { createRandomId } from "./random-id.ts";
 
 /** 中文注释：后端冻结协议里 metadata.kind 的三种卡片值（见 types/chat.ts）。 */
 const CARD_KINDS: readonly ChatCardKind[] = ["paper_list", "deep_read_report", "review"];
@@ -297,7 +297,7 @@ export class SessionStreamAggregator {
     }
 
     return {
-      ...(metadata as SessionRuntimeEvent),
+      ...(metadata as unknown as SessionRuntimeEvent),
       event: event.event_type,
       session_key: String(metadata.session_key ?? ""),
       content: String(metadata.content ?? metadata.message ?? event.content ?? ""),
@@ -715,7 +715,7 @@ function slimCardPayload(kind: ChatCardKind, metadata: Record<string, unknown>):
   if (kind === "deep_read_report") {
     return slimDeepReadCard(metadata);
   }
-  return metadata as ChatCardPayload;
+  return metadata as unknown as ChatCardPayload;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -735,13 +735,29 @@ function scoreFrom(value: unknown): number {
   return 0;
 }
 
-/** 精读卡片只留下标题、总结和四个分数，完整报告不进聊天快照。 */
+/** 把后端传来的计数读成非负整数；缺失或不是数字时按 0 处理。 */
+function countFrom(value: unknown): number {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : 0;
+}
+
+/**
+ * 精读卡片只留下标题、总结、四个分数和覆盖情况，完整报告不进聊天快照。
+ *
+ * 中文说明：quality 缺失时按 "unknown" 处理（改造前落库的旧卡片事件就没有这个字段），
+ * 页面上会显示成"覆盖未知"，而不是默认它是读完整的。
+ */
 function slimDeepReadCard(metadata: Record<string, unknown>): DeepReadCardPayload {
   const report = asRecord(metadata.report);
   return {
     kind: "deep_read_report",
     paper_id: String(metadata.paper_id ?? report.paper_id ?? ""),
     source: String(metadata.source ?? report.source ?? ""),
+    quality: String(metadata.quality ?? report.quality ?? "unknown"),
+    total_chunks: countFrom(metadata.total_chunks ?? report.total_chunks),
+    read_chunks: countFrom(metadata.read_chunks ?? report.read_chunks),
+    failed_chunks: countFrom(metadata.failed_chunks ?? report.failed_chunks),
+    omitted_chunks: countFrom(metadata.omitted_chunks ?? report.omitted_chunks),
     artifact_id: String(metadata.artifact_id ?? report.artifact_id ?? ""),
     fulltext_available: Boolean(metadata.fulltext_available),
     fulltext_failure_reason: String(metadata.fulltext_failure_reason ?? ""),

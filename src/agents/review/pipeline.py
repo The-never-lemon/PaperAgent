@@ -81,6 +81,15 @@ REVIEW_STAGE = "generate_review"
 # 产物类型常量，写 artifact 时使用。
 ARTIFACT_TYPE_REVIEW = "final_review"
 
+# 综述产物的质量等级（实施方案第 3 项）。
+# 中文说明：这三档说的是"这篇综述本身写得好不好"，和整轮运行是成功还是失败
+# 完全是两回事——审查模型坏了、某一节只能留下失败占位，综述照样保存、照样能读能下载，
+# 但必须如实标明质量，不能让用户以为每节都写完了、都审过了。
+# 取值和精读报告的质量等级用同一套词（complete/partial/degraded），前端和评估口径统一。
+REVIEW_QUALITY_COMPLETE = "complete"
+REVIEW_QUALITY_PARTIAL = "partial"
+REVIEW_QUALITY_DEGRADED = "degraded"
+
 # 摘要默认字数。
 ABSTRACT_WORD_COUNT = 300
 
@@ -817,6 +826,79 @@ async def _node_compile_document(state: ReviewState, deps: ReviewDeps) -> JsonOb
     }
 
 
+def _summarize_review_quality(written_sections: list[JsonObject]) -> JsonObject:
+    """汇总各小节的写作与审查情况，给出整篇综述的质量等级。
+
+    中文说明：逐节看两件事——正文是不是失败占位（写作模型压根没写出东西），
+    以及审查结论是什么（通过／不通过／审查模型不可用）。
+
+    分档规则：
+      degraded —— 至少一节是失败占位，正文不是真写出来的；
+      partial  —— 没有占位，但至少一节审查不可用、审查没通过、或没留下审查结论；
+      complete —— 每一节都正常写出来，并且审查明确通过。
+
+    Returns:
+        {"quality": 等级, "degraded_reason": 给用户看的一句说明, "affected_sections": 受影响小节编号}。
+    """
+
+    if not written_sections:
+        # 中文注释：一个小节都没有，谈不上"每节都写完、都审过"。以前这里会一路
+        # 走到 complete，把一份空综述标成质量完好。
+        return {
+            "quality": REVIEW_QUALITY_DEGRADED,
+            "degraded_reason": "这篇综述没有写出任何小节。",
+            "affected_sections": [],
+        }
+
+    placeholder_sections: list[str] = []
+    unavailable_sections: list[str] = []
+    rejected_sections: list[str] = []
+    unreviewed_sections: list[str] = []
+    for section in written_sections:
+        section_id = str(section.get("section_id") or "")
+        if section.get("placeholder"):
+            placeholder_sections.append(section_id)
+            continue
+        review = section.get("review")
+        status = str(review.get("status") or "") if isinstance(review, dict) else ""
+        if status == "unavailable":
+            unavailable_sections.append(section_id)
+        elif status == "rejected":
+            rejected_sections.append(section_id)
+        elif status != "passed":
+            # 旧数据或异常路径没留下审查结论：不能推定它审过了。
+            unreviewed_sections.append(section_id)
+
+    if placeholder_sections:
+        quality = REVIEW_QUALITY_DEGRADED
+    elif unavailable_sections or rejected_sections or unreviewed_sections:
+        quality = REVIEW_QUALITY_PARTIAL
+    else:
+        quality = REVIEW_QUALITY_COMPLETE
+
+    reasons: list[str] = []
+    if placeholder_sections:
+        reasons.append("以下小节写作失败，正文只是占位说明：" + "、".join(placeholder_sections))
+    if unavailable_sections:
+        reasons.append("以下小节没能完成审查（审查模型不可用或调用失败）：" + "、".join(unavailable_sections))
+    if rejected_sections:
+        reasons.append("以下小节审查未通过、修改次数用尽后保留：")
+        reasons[-1] += "、".join(rejected_sections)
+    if unreviewed_sections:
+        reasons.append("以下小节没有记录审查结论：" + "、".join(unreviewed_sections))
+
+    return {
+        "quality": quality,
+        "degraded_reason": "；".join(reasons),
+        "affected_sections": [
+            *placeholder_sections,
+            *unavailable_sections,
+            *rejected_sections,
+            *unreviewed_sections,
+        ],
+    }
+
+
 async def _node_finalize(state: ReviewState, deps: ReviewDeps) -> JsonObject:
     """收尾：保存产物、推 review 卡片、报出整个综述的 token 用量。
 
@@ -831,6 +913,8 @@ async def _node_finalize(state: ReviewState, deps: ReviewDeps) -> JsonObject:
     references = list(state.get("references") or [])
     sections_view = list(state.get("sections_view") or [])
     word_count = int(state.get("word_count") or 0)
+    # 这篇综述的质量等级：不是每节都写完、都审过的时候要如实标出来。
+    summary = _summarize_review_quality(written_sections)
 
     # 存 artifact（一律走 repo.write_artifact，禁止直接写文件）。
     deps.reporter.progress("正在保存综述产物", stage=REVIEW_STAGE, event_key=deps.event_key)
@@ -848,20 +932,31 @@ async def _node_finalize(state: ReviewState, deps: ReviewDeps) -> JsonObject:
             "reference_count": len(references),
             "word_count": word_count,
             "abstract_status": str(state.get("abstract_status") or ""),
+            "quality": summary["quality"],
+            "degraded_reason": summary["degraded_reason"],
+            "affected_sections": summary["affected_sections"],
         },
     )
     artifact_id = str(record.get("id") or "")
 
     # 推 review 卡片（role 用 system，不干扰助手消息缓冲区）。
+    # 中文注释：不是每节都写完、都审过的时候，卡片标题就要说清楚，
+    # 不能让人以为这是一篇完整综述。
+    card_text = f"综述《{topic_text[:TOPIC_PREVIEW_CHARS]}》已生成（{word_count} 字，{len(sections_view)} 节）"
+    if summary["quality"] != REVIEW_QUALITY_COMPLETE:
+        card_text += "；部分章节未完成"
     deps.reporter.message(
         role="system",
-        content=f"综述《{topic_text[:TOPIC_PREVIEW_CHARS]}》已生成（{word_count} 字，{len(sections_view)} 节）",
+        content=card_text,
         metadata={
             "kind": "review",
             "artifact_id": artifact_id,
             "word_count": word_count,
             "sections": sections_view,
             "topic": topic_text,
+            "quality": summary["quality"],
+            "degraded_reason": summary["degraded_reason"],
+            "affected_sections": summary["affected_sections"],
         },
     )
 
@@ -882,6 +977,8 @@ async def _node_finalize(state: ReviewState, deps: ReviewDeps) -> JsonObject:
             "topic": topic_text[:TOPIC_PREVIEW_CHARS],
             "word_count": word_count,
             "section_count": len(sections_view),
+            "quality": summary["quality"],
+            "affected_sections": summary["affected_sections"],
             "input_tokens": total_input,
             "output_tokens": total_output,
         },

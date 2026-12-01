@@ -7,10 +7,11 @@
  * 中文说明：
  * 多行输入，Enter 发送、Shift+Enter 换行；运行中发送按钮变成"停止"按钮
  * （点了以后向后端发真正的取消请求）。欢迎态（variant=welcome）会显示
- * 刊名、大标题、书写栏和方向目录，用于还没有任何消息的新会话。
+ * 研究问题、输入框和示例方向，用于还没有任何消息的新会话。
  */
-import { computed, ref } from "vue";
-import { LoaderCircle, SendHorizonal, Square } from "lucide-vue-next";
+import { computed, nextTick, ref, watch } from "vue";
+import { BookOpen, LoaderCircle, NotebookPen, Search, SendHorizonal, Square } from "lucide-vue-next";
+import type { TopicSuggestion } from "../../api/topics";
 
 defineOptions({ name: "ChatComposer" });
 
@@ -30,6 +31,8 @@ const props = withDefaults(
     helperText?: string;
     placeholder?: string;
     rows?: number;
+    /** 中文说明：来自应用启动提炼的主题；没有模型、没有历史或生成失败时使用下面的默认示例。 */
+    suggestedTopics?: TopicSuggestion[];
   }>(),
   {
     cancelling: false,
@@ -57,9 +60,9 @@ const isWelcome = computed(() => props.variant === "welcome");
 /**
  * 欢迎态的快速开始示例。
  * 中文说明：左边写短标题（像目录里的条目名），右边写领域提示；
- * 真正发给助手的是 prompt 整句。点一下就发出去，新用户不用自己琢磨第一句。
+ * 点击后只填入问题，让用户先修改范围、年份和篇数，确认后再发送。
  */
-const quickStarts = [
+const defaultQuickStarts = [
   {
     title: "KV Cache 压缩",
     hint: "推理加速",
@@ -82,15 +85,28 @@ const quickStarts = [
   },
 ];
 
-/** 点击快速开始：把示例文字填进输入框并立即发送。 */
-function useQuickStart(text: string) {
+// 中文说明：启动提炼成功后替换示例，点击行为仍然只是填入问题，不会自动发送。
+const quickStarts = computed(() => props.suggestedTopics?.length ? props.suggestedTopics : defaultQuickStarts);
+
+/** 中文说明：示例只是起点，不会因为误点就开始调用模型。填好后把光标交给用户。 */
+async function useQuickStart(text: string) {
   if (props.sending || props.running) {
     return;
   }
   emit("update:modelValue", text);
-  // 中文注释：等 v-model 的更新写回父组件后再触发提交，保证发送的是示例全文。
-  requestAnimationFrame(() => emit("submit"));
+  await nextTick();
+  focusInput();
 }
+
+/** 中文说明：输入较长问题时自动加高，到上限后在框内滚动，避免挡住上面的回复。 */
+function resizeInput() {
+  const input = textareaElement.value;
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 220)}px`;
+}
+
+watch(() => props.modelValue, () => nextTick(resizeInput), { flush: "post" });
 
 /** 把输入框内容更新回父组件。 */
 function onInput(event: Event) {
@@ -118,16 +134,17 @@ defineExpose({ focusInput });
 
 <template>
   <div class="chat-composer" :data-variant="variant">
-    <!-- 中文说明：欢迎页从上往下排：刊名和提问在上，输入框和方向目录在下。 -->
+    <!-- 中文说明：品牌只在侧栏展示；这里把空间留给研究问题和输入框。 -->
     <div :class="isWelcome ? 'chat-welcome-spread' : undefined">
       <div v-if="isWelcome" class="chat-welcome-copy">
-        <div class="chat-welcome-masthead">
-          <img class="welcome-logo" src="/logo.svg?v=2" alt="" />
-          <span>PaperAgent</span>
-        </div>
         <div class="chat-welcome-lead">
           <h2>{{ heading }}</h2>
           <p v-if="helperText">{{ helperText }}</p>
+        </div>
+        <div class="chat-welcome-path" aria-label="支持的研究操作">
+          <span><Search :size="15" /> 检索文献</span>
+          <span><BookOpen :size="15" /> 精读与追问</span>
+          <span><NotebookPen :size="15" /> 整理研究综述</span>
         </div>
       </div>
 
@@ -140,14 +157,15 @@ defineExpose({ focusInput });
             :rows="rows"
             :placeholder="placeholder"
             :disabled="sending"
+            aria-label="调研问题"
             @input="onInput"
             @keydown="onKeydown"
           ></textarea>
           <div class="chat-composer-actions">
             <!-- 中文说明：欢迎页空闲时不写「准备就绪」，那几个字不帮用户做事，只占位置。
                  改成键盘提示；真的在发送或停止时，再换成原来的状态文字。 -->
-            <span v-if="isWelcome && !statusText" class="chat-welcome-keyhint">Enter 发送，Shift + Enter 换行</span>
-            <span v-else-if="statusText" class="chat-composer-status">{{ statusText }}</span>
+            <span v-if="!statusText" class="chat-welcome-keyhint">Enter 发送，Shift + Enter 换行</span>
+            <span v-else class="chat-composer-status" role="status">{{ statusText }}</span>
             <!-- 中文注释：只有 cancellable 为 true 时才显示停止按钮，避免刷新后
                  activeRunId 丢失时用户看到一个能点但毫无反应的「停止」。 -->
             <button
@@ -169,13 +187,13 @@ defineExpose({ focusInput });
             >
               <LoaderCircle v-if="sending" class="spinning" :size="15" />
               <SendHorizonal v-else :size="15" />
-              <span>发送</span>
+              <span>{{ sending ? "发送中" : isWelcome ? "开始调研" : "发送" }}</span>
             </button>
           </div>
         </div>
 
         <div v-if="isWelcome" class="chat-welcome-toc">
-          <p class="chat-welcome-toc-label">或从这些方向开始</p>
+          <p class="chat-welcome-toc-label">{{ props.suggestedTopics?.length ? '根据历史对话推荐，点击后可修改' : '试试这些问题，点击后可修改' }}</p>
           <button
             v-for="topic in quickStarts"
             :key="topic.prompt"

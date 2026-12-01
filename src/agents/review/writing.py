@@ -145,6 +145,9 @@ async def write_section(
         "revision_count": int(state.get("revision_count") or 0),
         "completed": bool(state.get("completed")),
         "warnings": list(state.get("warnings") or []),
+        # 中文注释：这一节的正文是不是失败占位。综述收尾时靠它决定整篇的质量等级，
+        # 不能拿正文去比对中文占位文案——那样改一次文案就静默失效了。
+        "placeholder": bool(state.get("draft_is_placeholder")),
     }
     # 中文说明：结构化摘要里的来源标记和切片检索返回的 chunkId 都是“证据位置”，
     # 不能直接作为正文引用。这里在小节离开前统一换成真正的 paperId，
@@ -212,6 +215,10 @@ async def plan_or_write(
             **state,
             "action_type": "draft",
             "draft": draft,
+            # 中文注释：这一节的正文是失败占位，不是真写出来的。打个结构化标记，
+            # 综述收尾时据此把整篇标成"降级"。不能靠去正文里找那句中文占位文案，
+            # 那样以后改文案就会静默失效。
+            "draft_is_placeholder": True,
             "cited_paper_ids": _paper_ids_from_any([state.get("evidence_map"), draft]),
             "completed": True,
             "warnings": [*list(state.get("warnings") or []), "未配置可用的写作模型，已生成保守正文草稿。"],
@@ -231,6 +238,7 @@ async def plan_or_write(
             **state,
             "action_type": "draft",
             "draft": draft,
+            "draft_is_placeholder": True,
             "cited_paper_ids": _paper_ids_from_any([state.get("evidence_map"), draft]),
             "raw_model_outputs": raw_outputs,
             "warnings": [*list(state.get("warnings") or []), f"写作模型调用失败，已生成保守正文草稿：{raw_output}"],
@@ -238,7 +246,8 @@ async def plan_or_write(
 
     parsed = _extract_json_object(raw_output)
     if parsed is None:
-        draft = raw_output.strip() or _fallback_draft(state)
+        model_text = raw_output.strip()
+        draft = model_text or _fallback_draft(state)
         # 中文注释：这里是一条静默降级路径——模型没按约定返回结构化结果，
         # 我们退而求其次把它的自由文本当成正文草稿。降级本身是设计好的，
         # 但以前只写进 warnings 列表，而 warnings 既不落日志也不进产物元数据，
@@ -255,6 +264,8 @@ async def plan_or_write(
             **state,
             "action_type": "draft",
             "draft": draft,
+            # 模型给了自由文本就算写出来了；文本为空才退化成失败占位。
+            "draft_is_placeholder": not model_text,
             "cited_paper_ids": _paper_ids_from_any([state.get("evidence_map"), draft]),
             "raw_model_outputs": raw_outputs,
             "warnings": [*list(state.get("warnings") or []), "写作模型没有返回 JSON，已把模型文本当作草稿使用。"],
@@ -271,6 +282,7 @@ async def plan_or_write(
         }
 
     draft = str(parsed.get("content") or "").strip()
+    draft_is_placeholder = not draft
     if not draft:
         draft = _fallback_draft(state)
     paper_ids = _deduplicate_strings(
@@ -287,6 +299,7 @@ async def plan_or_write(
         **state,
         "action_type": "draft",
         "draft": draft,
+        "draft_is_placeholder": draft_is_placeholder,
         "cited_paper_ids": paper_ids,
         "raw_model_outputs": raw_outputs,
         "warnings": warnings,
@@ -322,23 +335,34 @@ async def review_draft(
     _notify_section_progress(progress_callback, "正在审查写作内容")
     draft = str(state.get("draft") or "").strip()
     if llm is None:
+        # 没有审查模型只代表审查无法进行，不能把它记成“已通过”。
+        # 小节仍要结束，否则写作循环会一直重写同一节。
         return {
             **state,
-            "review": {"passed": True, "suggestions": [], "message": "未配置审查模型，已跳过模型审查。"},
+            "review": {"status": "unavailable", "passed": False, "suggestions": [], "message": "未配置审查模型，未进行审查。"},
             "completed": True,
         }
     if not draft:
         return {
             **state,
-            "review": {"passed": False, "suggestions": ["正文为空，需要先生成小节正文。"]},
+            "review": {"status": "rejected", "passed": False, "suggestions": ["正文为空，需要先生成小节正文。"]},
             "completed": False,
         }
 
-    response = await llm.provider.chat(
-        _review_messages(state),
-        temperature=0,
-        reasoning_effort="medium",
-    )
+    try:
+        response = await llm.provider.chat(
+            _review_messages(state),
+            temperature=0,
+            reasoning_effort="medium",
+        )
+    except Exception as exc:
+        # 模型调用抛错时保留已经写出的正文，并明确说明这一节没有经过审查。
+        return {
+            **state,
+            "review": {"status": "unavailable", "passed": False, "suggestions": [], "message": "审查模型调用异常，未完成审查。"},
+            "completed": True,
+            "warnings": [*list(state.get("warnings") or []), f"审查模型调用异常：{exc}"],
+        }
     _notify_section_usage(progress_callback, response)
     raw_output = str(getattr(response, "content", "") or "")
     raw_outputs = [*list(state.get("raw_model_outputs") or []), raw_output]
@@ -346,13 +370,22 @@ async def review_draft(
         return {
             **state,
             "raw_model_outputs": raw_outputs,
-            "review": {"passed": True, "suggestions": [], "message": "审查模型调用失败，保留当前正文。"},
+            "review": {"status": "unavailable", "passed": False, "suggestions": [], "message": "审查模型调用失败，保留当前正文但未完成审查。"},
             "completed": True,
             "warnings": [*list(state.get("warnings") or []), f"审查模型调用失败：{raw_output}"],
         }
 
-    parsed = _extract_json_object(raw_output) or {}
-    passed = bool(parsed.get("passed"))
+    parsed = _extract_json_object(raw_output)
+    # 只有真正的布尔值才算审查结论。“false”这样的文字不能被 bool() 误判成通过。
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("passed"), bool):
+        return {
+            **state,
+            "raw_model_outputs": raw_outputs,
+            "review": {"status": "unavailable", "passed": False, "suggestions": [], "message": "审查模型没有返回明确结论，保留当前正文。"},
+            "completed": True,
+            "warnings": [*list(state.get("warnings") or []), "审查模型没有返回明确的通过或不通过结论。"],
+        }
+    passed = parsed["passed"]
     suggestions = _string_list(parsed.get("suggestions"))
     if passed or int(state.get("revision_count") or 0) >= MAX_REVISION_ROUNDS:
         message = str(parsed.get("message") or ("审查通过" if passed else "修改次数已达到上限，保留当前正文")).strip()
@@ -371,13 +404,13 @@ async def review_draft(
         return {
             **state,
             "raw_model_outputs": raw_outputs,
-            "review": {"passed": passed, "suggestions": suggestions, "message": message},
+            "review": {"status": "passed" if passed else "rejected", "passed": passed, "suggestions": suggestions, "message": message},
             "completed": True,
         }
     return {
         **state,
         "raw_model_outputs": raw_outputs,
-        "review": {"passed": False, "suggestions": suggestions, "message": str(parsed.get("message") or "")},
+        "review": {"status": "rejected", "passed": False, "suggestions": suggestions, "message": str(parsed.get("message") or "")},
         "revision_suggestions": suggestions,
         "revision_count": int(state.get("revision_count") or 0) + 1,
         "completed": False,

@@ -89,7 +89,7 @@ def create_workspace_router(repo: SessionRepository) -> APIRouter:
                     "source": str(paper.get("source") or ""),
                     # 中文注释：这里给完整摘要，不再截断。前端点论文编号弹出的信息卡片
                     # 就是靠这个字段展示全文摘要的；截断会让用户看到半句话。
-                    # （对话流里的论文卡片另有一份截断长度，那张卡片本来就只显示三行。）
+                    # 对话里的论文卡片也复用这里的摘要；收起时只限制显示行数，不截掉原文。
                     "abstract": str(paper.get("abstract") or ""),
                     "url": str(paper.get("url") or ""),
                     "pdf_url": str(paper.get("pdf_url") or ""),

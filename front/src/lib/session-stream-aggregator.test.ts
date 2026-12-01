@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { SessionStreamAggregator } from "./session-stream-aggregator";
+import { SessionStreamAggregator } from "./session-stream-aggregator.ts";
 import type { SessionRuntimeEvent, SessionThread, StoredSessionEvent } from "../types/sessions";
 
 function runtimeEvent(partial: Partial<SessionRuntimeEvent> & { event: string }): SessionRuntimeEvent {
